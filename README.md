@@ -1,20 +1,10 @@
-# iGPSPORT Sync - Cloudflare starter
+# iGPSPORT Sync v2 - Intervals.icu read-only
+Replace only `src/index.js` and `public/index.html` in the existing GitHub repository, preserving the existing `wrangler.jsonc` and `package.json`.
 
-Deployable **website shell**, not a working synchronization service yet. It deliberately does not accept credentials, fetch activities, or upload workouts until authentication, D1 persistence, and private API validation are implemented.
+The Cloudflare Worker reads `INTERVALS_API_KEY` from its secret environment binding and calls the official Intervals.icu API with Basic authentication (username `API_KEY`). The key never appears in browser responses. `GET /api/activities?days=30` reads completed activities; `GET /api/planned?days=7` reads future calendar workouts.
 
-## Upload to GitHub
-1. Extract this ZIP locally.
-2. In your GitHub repository, choose Add file > Upload files.
-3. Upload the contents of this directory **at repository root**, including `wrangler.jsonc`, `package.json`, `src/index.js`, and `public/index.html` (preserve folders).
-4. Commit changes. Do not upload API keys or passwords.
+IMPORTANT: Keep Cloudflare Access configured for **All traffic**, including production and preview, with only your own email allowed. This starter relies on Cloudflare Access enforcement at the edge. No write/upload functionality is enabled.
 
-## Cloudflare build settings
-Project name: `igpsport-sync`
-Build command: leave empty
-Deploy command: `npx wrangler deploy`
-Preview command: leave default
-Protect with Cloudflare Access: enable before sharing a deployment link; configure an email allowlist for your own address.
+After committing changes, inspect the Cloudflare deployment. If the secret was added to the wrong environment, add `INTERVALS_API_KEY` as a Secret for production. Never commit it to GitHub.
 
-The Worker serves static assets and `/api/status`. All other `/api/*` endpoints return 501 until implemented. This avoids a misleading or insecure 'working' sync button.
-
-Next development milestones: Cloudflare Access policy, D1 binding/schema, secret storage, read-only iGPSPORT/Intervals integrations, robust deduplication, Dropbox OAuth, planned workout write API validation (including HR targets on BiNavi Ultra), then enable sync buttons.
+Known limitations: dates use UTC (may differ by one day at midnight local time); response data is raw, with no pagination; planned workouts are only displayed, not uploaded to iGPSPORT. No real account testing was possible here.
