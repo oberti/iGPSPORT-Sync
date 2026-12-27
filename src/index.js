@@ -7,7 +7,14 @@ async function intervals(path, env) {
     const r = await fetch(API + path, {headers:{Authorization:'Basic '+auth,Accept:'application/json'},redirect:'error'});
     if (!r.ok) return json({error:r.status===401?'API key non valida':`Intervals.icu ha risposto HTTP ${r.status}`},502);
     return json(await r.json());
-  } catch {return json({error:'Connessione a Intervals.icu non riuscita'},502);}
+ } catch (error) {
+  console.error("Intervals API failure:", error.name, error.message);
+
+  return json({
+    error: "Errore nella comunicazione con Intervals.icu",
+    tipo: error.name,
+    dettaglio: error.message
+  }, 502);
 }
 export default {
   async fetch(request, env) {
