@@ -1,4 +1,4 @@
-// iGPSPORT Sync V4.1 - Cloudflare Worker - SOLA LETTURA
+// iGPSPORT Sync V5 - TEST FIT - Cloudflare Worker - SOLA LETTURA
 // Conserva gli endpoint Intervals.icu e iGPSPORT gia' funzionanti.
 const INTERVALS_API = "https://intervals.icu/api/v1";
 const IGPSPORT_API = "https://prod.eu.igpsport.com/service/";
@@ -199,7 +199,7 @@ async function getIGPSPORTActivities(url, env) {
   try {
     const limit = getNumber(url, "limit", 20, 1000);
     const activities = (await fetchIGPSPORTActivities(limit, env)).map(normalizeActivity);
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "4.1", total: activities.length, activities });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.0", total: activities.length, activities });
   } catch (error) {
     console.error("iGPSPORT error:", error.name, error.message);
     return apiError("Lettura iGPSPORT non riuscita", 502, { tipo: error.name, dettaglio: "Controlla i log Cloudflare" });
@@ -217,15 +217,72 @@ async function getIGPSPORTFields(env) {
         valorizzato: value !== null && value !== undefined && value !== ""
       };
     });
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "4.1", diagnostic: "nomi_campi", fields });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.0", diagnostic: "nomi_campi", fields });
   } catch (error) {
     console.error("iGPSPORT fields error:", error.name, error.message);
     return apiError("Diagnostica iGPSPORT non riuscita");
   }
 }
+
+// TEST SICURO: verifica soltanto il riferimento al FIT dell'attivita' del 27/12/2026.
+// Non restituisce il link firmato, il token, il file o dati personali.
+async function checkIGPSPORTFit(env) {
+  const rideId = 300049279;
+  try {
+    const token = await igpsportLogin(env);
+    const response = await fetch(
+      IGPSPORT_API + "web-gateway/web-analyze/activity/getDownloadUrl/" + rideId,
+      {
+        method: "GET",
+        headers: { Authorization: "Bearer " + token, Accept: "application/json" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(20000)
+      }
+    );
+    if (!response.ok) {
+      return jsonResponse({
+        success: false, source: "iGPSPORT", rideId,
+        fase: "getDownloadUrl", httpStatus: response.status,
+        message: "Il server non ha restituito un riferimento FIT valido"
+      }, 502);
+    }
+    const result = await response.json();
+    const data = result?.data;
+    // Il formato esatto della risposta europea non e' ancora verificato.
+    const candidate = typeof data === "string" ? data :
+      (data?.url ?? data?.downloadUrl ?? data?.fitUrl ?? null);
+    let validLink = false;
+    if (typeof candidate === "string") {
+      try {
+        const parsed = new URL(candidate);
+        validLink = parsed.protocol === "https:";
+      } catch (_) { validLink = false; }
+    }
+    return jsonResponse({
+      success: validLink,
+      source: "iGPSPORT",
+      version: "5.0",
+      rideId,
+      fase: "getDownloadUrl",
+      apiCode: typeof result?.code === "number" ? result.code : null,
+      riferimentoFitDisponibile: validLink,
+      formatoData: Array.isArray(data) ? "array" : (data === null ? "null" : typeof data),
+      campiData: data && typeof data === "object" && !Array.isArray(data)
+        ? Object.keys(data).filter(key => !/token|secret|password|auth|cookie/i.test(key)).slice(0, 20)
+        : [],
+      message: validLink
+        ? "Riferimento FIT individuato. Nessun file scaricato o caricato."
+        : "Riferimento FIT non riconosciuto: verificare la struttura della risposta."
+    });
+  } catch (error) {
+    console.error("iGPSPORT FIT check error:", error.name, error.message);
+    return apiError("Test FIT iGPSPORT non riuscito", 502, { tipo: error.name });
+  }
+}
+
 function getStatus(env) {
   return jsonResponse({
-    application: "iGPSPORT Sync", version: "4.1",
+    application: "iGPSPORT Sync", version: "5.0",
     intervals: env.INTERVALS_API_KEY ? "configurato" : "non configurato",
     igpsport: env.IGPSPORT_USERNAME && env.IGPSPORT_PASSWORD ? "configurato" : "non configurato",
     dropbox: "non collegato", mode: "sola lettura"
@@ -241,6 +298,7 @@ export default {
       if (path === "/api/planned") return getIntervalsPlanned(url, env);
       if (path === "/api/igpsport/activities") return getIGPSPORTActivities(url, env);
       if (path === "/api/igpsport/fields") return getIGPSPORTFields(env);
+      if (path === "/api/igpsport/fit-check") return checkIGPSPORTFit(env);
     }
     if (path.startsWith("/api/")) return apiError("Funzione non implementata", 501);
     if (env.ASSETS) return env.ASSETS.fetch(request);
