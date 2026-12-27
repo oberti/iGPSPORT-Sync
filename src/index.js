@@ -1,4 +1,4 @@
-// iGPSPORT Sync V5.1 - DOWNLOAD FIT (nome originale) - Cloudflare Worker - SOLA LETTURA
+// iGPSPORT Sync V5.2 - NOMI FIT AUTOMATICI - Cloudflare Worker - SOLA LETTURA
 // Conserva gli endpoint Intervals.icu e iGPSPORT gia' funzionanti.
 const INTERVALS_API = "https://intervals.icu/api/v1";
 const IGPSPORT_API = "https://prod.eu.igpsport.com/service/";
@@ -199,7 +199,7 @@ async function getIGPSPORTActivities(url, env) {
   try {
     const limit = getNumber(url, "limit", 20, 1000);
     const activities = (await fetchIGPSPORTActivities(limit, env)).map(normalizeActivity);
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.1", total: activities.length, activities });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.2", total: activities.length, activities });
   } catch (error) {
     console.error("iGPSPORT error:", error.name, error.message);
     return apiError("Lettura iGPSPORT non riuscita", 502, { tipo: error.name, dettaglio: "Controlla i log Cloudflare" });
@@ -217,7 +217,7 @@ async function getIGPSPORTFields(env) {
         valorizzato: value !== null && value !== undefined && value !== ""
       };
     });
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.1", diagnostic: "nomi_campi", fields });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.2", diagnostic: "nomi_campi", fields });
   } catch (error) {
     console.error("iGPSPORT fields error:", error.name, error.message);
     return apiError("Diagnostica iGPSPORT non riuscita");
@@ -261,7 +261,7 @@ async function checkIGPSPORTFit(env) {
     return jsonResponse({
       success: validLink,
       source: "iGPSPORT",
-      version: "5.1",
+      version: "5.2",
       rideId,
       fase: "getDownloadUrl",
       apiCode: typeof result?.code === "number" ? result.code : null,
@@ -281,9 +281,107 @@ async function checkIGPSPORTFit(env) {
 }
 
 
-// V5.1: download FIT per il SOLO rideId verificato 300049279.
+
+// Estrae il timestamp di partenza dai messaggi FIT session (global 18, campo 2).
+// Se manca, usa il primo timestamp record (global 20, campo 253).
+// I timestamp FIT sono secondi dal 31/12/1989 00:00 UTC.
+function getFitStartTime(bytes) {
+  const headerSize = bytes[0];
+  const dataSize = new DataView(bytes.buffer, bytes.byteOffset).getUint32(4, true);
+  const end = headerSize + dataSize;
+  const definitions = new Array(16);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = headerSize;
+  let sessionStart = null;
+  let firstRecord = null;
+  while (pos < end) {
+    const head = bytes[pos++];
+    if (head & 0x80) {
+      const local = (head >> 5) & 3;
+      const def = definitions[local];
+      if (!def) return null;
+      const parsed = readFitMessage(def, bytes, view, pos, end);
+      if (!parsed) return null;
+      pos = parsed.next;
+      if (def.global === 18 && parsed.values[2] != null) {
+        const n = parsed.values[2];
+        if (sessionStart === null || n < sessionStart) sessionStart = n;
+      }
+      if (def.global === 20 && firstRecord === null && parsed.values[253] != null) {
+        firstRecord = parsed.values[253];
+      }
+      continue;
+    }
+    const local = head & 15;
+    if (head & 0x40) {
+      if (pos + 5 > end) return null;
+      const architecture = bytes[pos + 1];
+      const little = architecture === 0;
+      const global = view.getUint16(pos + 2, little);
+      const fieldCount = bytes[pos + 4];
+      pos += 5;
+      if (pos + fieldCount * 3 > end) return null;
+      const fields = [];
+      for (let i = 0; i < fieldCount; i++) {
+        fields.push({ number: bytes[pos], size: bytes[pos + 1], base: bytes[pos + 2] });
+        pos += 3;
+      }
+      if (head & 0x20) {
+        if (pos + 1 > end) return null;
+        const devCount = bytes[pos++];
+        if (pos + devCount * 3 > end) return null;
+        for (let i = 0; i < devCount; i++) {
+          fields.push({ number: -1, size: bytes[pos + 1], base: 0 });
+          pos += 3;
+        }
+      }
+      definitions[local] = { global, little, fields };
+    } else {
+      const def = definitions[local];
+      if (!def) return null;
+      const parsed = readFitMessage(def, bytes, view, pos, end);
+      if (!parsed) return null;
+      pos = parsed.next;
+      if (def.global === 18 && parsed.values[2] != null) {
+        const n = parsed.values[2];
+        if (sessionStart === null || n < sessionStart) sessionStart = n;
+      }
+      if (def.global === 20 && firstRecord === null && parsed.values[253] != null) {
+        firstRecord = parsed.values[253];
+      }
+    }
+  }
+  const seconds = sessionStart ?? firstRecord;
+  if (seconds == null || seconds === 0xffffffff || seconds < 0) return null;
+  const date = new Date((631065600 + seconds) * 1000);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+function readFitMessage(def, bytes, view, pos, end) {
+  const values = {};
+  for (const field of def.fields) {
+    if (pos + field.size > end) return null;
+    if ((field.number === 2 && def.global === 18 ||
+         field.number === 253 && def.global === 20) &&
+        field.size === 4 && (field.base & 31) === 6) {
+      values[field.number] = view.getUint32(pos, def.little);
+    }
+    pos += field.size;
+  }
+  return { next: pos, values };
+}
+function makeFitFilename(date) {
+  // L'ora locale italiana viene calcolata con la zona Europe/Rome (anche ora legale).
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Rome", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  return `ride-0-${values.year}-${values.month}-${values.day}-${values.hour}-${values.minute}-${values.second}.fit`;
+}
+
+// Download FIT per ID specificato, predefinito 300049279.
 // Il link firmato resta sul server. Nessun upload o salvataggio permanente.
-const TEST_RIDE_ID = 300049279;
+const DEFAULT_RIDE_ID = 300049279;
 const MAX_FIT_BYTES = 25 * 1024 * 1024;
 
 function isAllowedFitHost(hostname) {
@@ -297,11 +395,14 @@ function isAllowedFitHost(hostname) {
   return suffixes.some(suffix => host === suffix || host.endsWith("." + suffix));
 }
 
-async function downloadTestFIT(env) {
+async function downloadTestFIT(env, url) {
+  const idRaw = url.searchParams.get("id") ?? String(DEFAULT_RIDE_ID);
+  if (!/^[1-9][0-9]{0,14}$/.test(idRaw)) return apiError("ID attività non valido", 400);
+  const rideId = idRaw;
   try {
     const token = await igpsportLogin(env);
     const urlResponse = await fetch(
-      IGPSPORT_API + "web-gateway/web-analyze/activity/getDownloadUrl/" + TEST_RIDE_ID,
+      IGPSPORT_API + "web-gateway/web-analyze/activity/getDownloadUrl/" + rideId,
       {
         method: "GET",
         headers: { Authorization: "Bearer " + token, Accept: "application/json" },
@@ -376,11 +477,14 @@ async function downloadTestFIT(env) {
     if (headerSize + dataSize + 2 !== total) {
       return apiError("Dimensione FIT incoerente: file incompleto o alterato");
     }
+    const startTime = getFitStartTime(bytes);
+    if (!startTime) return apiError("Data e ora di partenza non trovate nel FIT: nessun nome inventato");
+    const filename = makeFitFilename(startTime);
     return new Response(bytes, {
       status: 200,
       headers: {
         "Content-Type": "application/vnd.ant.fit",
-        "Content-Disposition": 'attachment; filename="ride-0-2026-12-27-09-00-32.fit"',
+        "Content-Disposition": `attachment; filename="${filename}"`,
         "Content-Length": String(total),
         "Cache-Control": "no-store, private",
         "X-Content-Type-Options": "nosniff"
@@ -394,7 +498,7 @@ async function downloadTestFIT(env) {
 
 function getStatus(env) {
   return jsonResponse({
-    application: "iGPSPORT Sync", version: "5.1",
+    application: "iGPSPORT Sync", version: "5.2",
     intervals: env.INTERVALS_API_KEY ? "configurato" : "non configurato",
     igpsport: env.IGPSPORT_USERNAME && env.IGPSPORT_PASSWORD ? "configurato" : "non configurato",
     dropbox: "non collegato", mode: "sola lettura"
@@ -411,7 +515,7 @@ export default {
       if (path === "/api/igpsport/activities") return getIGPSPORTActivities(url, env);
       if (path === "/api/igpsport/fields") return getIGPSPORTFields(env);
       if (path === "/api/igpsport/fit-check") return checkIGPSPORTFit(env);
-      if (path === "/api/igpsport/fit-download") return downloadTestFIT(env);
+      if (path === "/api/igpsport/fit-download") return downloadTestFIT(env, url);
     }
     if (path.startsWith("/api/")) return apiError("Funzione non implementata", 501);
     if (env.ASSETS) return env.ASSETS.fetch(request);
