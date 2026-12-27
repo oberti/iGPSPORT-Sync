@@ -1,7 +1,7 @@
 // iGPSPORT Sync V4.1 - Cloudflare Worker - SOLA LETTURA
 // Conserva gli endpoint Intervals.icu e iGPSPORT gia' funzionanti.
 const INTERVALS_API = "https://intervals.icu/api/v1";
-const IGPSPORT_API = "https://prod.en.igpsport.com/service/";
+const IGPSPORT_API = "https://prod.eu.igpsport.com/service/";
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
