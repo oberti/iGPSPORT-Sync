@@ -1,4 +1,4 @@
-// iGPSPORT Sync V8.2 - BATCH 100 - Cloudflare Worker - SOLA LETTURA
+// iGPSPORT Sync V9 - DROPBOX OAUTH READ ONLY - Cloudflare Worker - SOLA LETTURA
 // Conserva gli endpoint Intervals.icu e iGPSPORT gia' funzionanti.
 const INTERVALS_API = "https://intervals.icu/api/v1";
 const IGPSPORT_API = "https://prod.eu.igpsport.com/service/";
@@ -199,7 +199,7 @@ async function getIGPSPORTActivities(url, env) {
   try {
     const limit = getNumber(url, "limit", 20, 1000);
     const activities = (await fetchIGPSPORTActivities(limit, env)).map(normalizeActivity);
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "8.2", total: activities.length, activities });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "9.0", total: activities.length, activities });
   } catch (error) {
     console.error("iGPSPORT error:", error.name, error.message);
     return apiError("Lettura iGPSPORT non riuscita", 502, { tipo: error.name, dettaglio: "Controlla i log Cloudflare" });
@@ -217,7 +217,7 @@ async function getIGPSPORTFields(env) {
         valorizzato: value !== null && value !== undefined && value !== ""
       };
     });
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "8.2", diagnostic: "nomi_campi", fields });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "9.0", diagnostic: "nomi_campi", fields });
   } catch (error) {
     console.error("iGPSPORT fields error:", error.name, error.message);
     return apiError("Diagnostica iGPSPORT non riuscita");
@@ -261,7 +261,7 @@ async function checkIGPSPORTFit(env) {
     return jsonResponse({
       success: validLink,
       source: "iGPSPORT",
-      version: "8.2",
+      version: "9.0",
       rideId,
       fase: "getDownloadUrl",
       apiCode: typeof result?.code === "number" ? result.code : null,
@@ -654,7 +654,7 @@ async function getIGPSPORTComparison(url, env) {
   try {
     const raw = await fetchIGPSPORTActivities(offsetRaw + limit, env);
     const igpsport = raw.slice(offsetRaw, offsetRaw + limit).map(normalizeActivity);
-    if (!igpsport.length) return jsonResponse({ success: true, version: "8.2", total: 0, activities: [] });
+    if (!igpsport.length) return jsonResponse({ success: true, version: "9.0", total: 0, activities: [] });
     const days = igpsport.map(a => isoDay(a.data)).filter(Boolean).sort();
     if (!days.length) return apiError("Date iGPSPORT non riconosciute");
     const oldest = new Date(days[0] + "T00:00:00Z");
@@ -685,7 +685,7 @@ async function getIGPSPORTComparison(url, env) {
     };
     for (const a of activities) counts[a.confronto]++;
     return jsonResponse({
-      success: true, version: "8.2", mode: "sola lettura",
+      success: true, version: "9.0", mode: "sola lettura",
       limit, offset: offsetRaw, total: activities.length,
       intervallo: { oldest: formatDate(oldest), newest: formatDate(newest) },
       counts, activities,
@@ -851,7 +851,7 @@ async function syncMissingFits(request, env) {
   }
   return jsonResponse({
     success: results.every(r => r.stato !== "errore"),
-    version: "8.2", mode: "manuale", offset,
+    version: "9.0", mode: "manuale", offset,
     analizzati: data.activities.length,
     mancantiPrimaDelCaricamento: missing.length,
     caricati: results.filter(r => r.stato === "caricato").length,
@@ -861,36 +861,224 @@ async function syncMissingFits(request, env) {
   });
 }
 
+
+// ======================================================
+// DROPBOX OAUTH: KV binding DROPBOX_AUTH, secrets DROPBOX_APP_KEY/SECRET.
+// I refresh token non sono mai inviati al browser o ai log.
+// Per ora solo controllo dei file, nessun upload Dropbox.
+// ======================================================
+const DROPBOX_FOLDER = "/iGPSPORT-FIT";
+function dropboxReady(env) {
+  return Boolean(env.DROPBOX_AUTH && env.DROPBOX_APP_KEY && env.DROPBOX_APP_SECRET);
+}
+function dropboxRedirect(request) {
+  return new URL("/api/dropbox/callback", request.url).toString();
+}
+async function startDropboxOAuth(request, env) {
+  if (!dropboxReady(env)) return apiError("Configura DROPBOX_AUTH e i Secrets Dropbox", 503);
+  const state = crypto.randomUUID() + crypto.randomUUID();
+  await env.DROPBOX_AUTH.put("state:" + state, "1", { expirationTtl: 600 });
+  const params = new URLSearchParams({
+    client_id: env.DROPBOX_APP_KEY,
+    response_type: "code",
+    token_access_type: "offline",
+    redirect_uri: dropboxRedirect(request),
+    scope: "files.metadata.read files.content.write",
+    state
+  });
+  return Response.redirect("https://www.dropbox.com/oauth2/authorize?" + params, 302);
+}
+async function finishDropboxOAuth(request, env) {
+  if (!dropboxReady(env)) return apiError("Dropbox non configurato", 503);
+  const url = new URL(request.url);
+  const state = url.searchParams.get("state");
+  const code = url.searchParams.get("code");
+  if (!state || !/^[0-9a-f-]{60,100}$/i.test(state) || !code) return apiError("Autorizzazione Dropbox non valida", 400);
+  const valid = await env.DROPBOX_AUTH.get("state:" + state);
+  if (valid !== "1") return apiError("Autorizzazione Dropbox scaduta o non valida", 403);
+  await env.DROPBOX_AUTH.delete("state:" + state);
+  const params = new URLSearchParams({
+    code, grant_type: "authorization_code", client_id: env.DROPBOX_APP_KEY,
+    client_secret: env.DROPBOX_APP_SECRET, redirect_uri: dropboxRedirect(request)
+  });
+  const response = await fetch("https://api.dropbox.com/oauth2/token", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params, redirect: "manual", signal: AbortSignal.timeout(20000)
+  });
+  if (!response.ok) return apiError("Dropbox ha rifiutato l'autorizzazione", 502, { httpStatus: response.status });
+  const data = await response.json();
+  if (typeof data.refresh_token !== "string") return apiError("Refresh token Dropbox non disponibile", 502);
+  await writeSecretKV(env,"refresh_token",data.refresh_token);
+  return Response.redirect(new URL("/?dropbox=connected", request.url).toString(), 302);
+}
+async function getDropboxAccessToken(env) {
+  if (!dropboxReady(env)) return null;
+  const refresh = await readSecretKV(env,"refresh_token");
+  if (!refresh) return null;
+  const params = new URLSearchParams({
+    grant_type: "refresh_token", refresh_token: refresh,
+    client_id: env.DROPBOX_APP_KEY, client_secret: env.DROPBOX_APP_SECRET
+  });
+  const response = await fetch("https://api.dropbox.com/oauth2/token", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params, redirect: "manual", signal: AbortSignal.timeout(20000)
+  });
+  if (!response.ok) throw new Error("Dropbox refresh HTTP " + response.status);
+  const data = await response.json();
+  if (typeof data.access_token !== "string") throw new Error("Dropbox access token mancante");
+  return data.access_token;
+}
+async function getDropboxStatus(env) {
+  if (!dropboxReady(env)) return jsonResponse({ success: true, stato: "non_configurato" });
+  const token = await readSecretKV(env,"refresh_token");
+  return jsonResponse({ success: true, stato: token ? "collegato" : "non_collegato", cartella: DROPBOX_FOLDER });
+}
+async function checkDropboxFiles(request, env) {
+  if (!dropboxReady(env)) return apiError("Dropbox non configurato", 503);
+  let body;
+  try { body = await request.json(); } catch (_) { return apiError("JSON non valido", 400); }
+  const names = body?.filenames;
+  if (!Array.isArray(names) || names.length > 20 || names.some(name =>
+    typeof name !== "string" || !/^ride-0-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.fit$/i.test(name))) {
+    return apiError("Elenco nomi FIT non valido (massimo 20)", 400);
+  }
+  try {
+    const token = await getDropboxAccessToken(env);
+    if (!token) return apiError("Dropbox non collegato", 409);
+    const results = [];
+    for (const filename of names) {
+      const response = await fetch("https://api.dropboxapi.com/2/files/get_metadata", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: JSON.stringify({ path: DROPBOX_FOLDER + "/" + filename }),
+        redirect: "manual", signal: AbortSignal.timeout(15000)
+      });
+      if (response.ok) {
+        const metadata = await response.json();
+        results.push({ filename, stato: metadata[".tag"] === "file" ? "salvato" : "da_verificare" });
+      } else if (response.status === 409) {
+        // 409 puo' indicare file assente o un altro conflitto: leggere il tag.
+        let detail = null;
+        try { detail = await response.json(); } catch (_) {}
+        const tag = detail?.error?.[".tag"];
+        const missing = tag === "path" && detail?.error?.path?.[".tag"] === "not_found";
+        results.push({ filename, stato: missing ? "mancante" : "da_verificare" });
+      } else {
+        results.push({ filename, stato: "da_verificare" });
+      }
+    }
+    return jsonResponse({ success: true, results });
+  } catch (error) {
+    console.error("Dropbox check error:", error.name);
+    return apiError("Controllo Dropbox non riuscito", 502);
+  }
+}
+
 function getStatus(env) {
   return jsonResponse({
-    application: "iGPSPORT Sync", version: "8.2",
+    application: "iGPSPORT Sync", version: "9.0",
     intervals: env.INTERVALS_API_KEY ? "configurato" : "non configurato",
     igpsport: env.IGPSPORT_USERNAME && env.IGPSPORT_PASSWORD ? "configurato" : "non configurato",
-    dropbox: "non collegato", mode: "sola lettura"
+    dropbox: dropboxReady(env) ? "configurato" : "non collegato", mode: "sola lettura"
   });
 }
+
+// SETTINGS: AES-256-GCM, encrypted KV; no secret values returned to clients.
+const SETTINGS_FIELDS = ["IGPSPORT_USERNAME","IGPSPORT_PASSWORD","INTERVALS_API_KEY","DROPBOX_APP_KEY","DROPBOX_APP_SECRET"];
+function settingsAvailable(env) { return Boolean(env.SETTINGS_STORE && env.SETTINGS_ENCRYPTION_KEY); }
+async function settingsKey(env) {
+  const hex = env.SETTINGS_ENCRYPTION_KEY;
+  if (typeof hex !== "string" || !/^[0-9a-f]{64}$/i.test(hex)) throw new Error("SETTINGS_ENCRYPTION_KEY deve avere 64 caratteri esadecimali");
+  const bytes = new Uint8Array(hex.match(/../g).map(x=>parseInt(x,16)));
+  return crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt","decrypt"]);
+}
+function encodeBytes(bytes) { return btoa(String.fromCharCode(...bytes)); }
+function decodeBytes(str) { return Uint8Array.from(atob(str), c=>c.charCodeAt(0)); }
+async function readSettings(env) {
+  if (!settingsAvailable(env)) return {};
+  const blob = await env.SETTINGS_STORE.get("settings:v1");
+  if (!blob) return {};
+  const obj = JSON.parse(blob);
+  if (obj.v !== 1) throw new Error("Formato impostazioni sconosciuto");
+  const plaintext = await crypto.subtle.decrypt({name:"AES-GCM",iv:decodeBytes(obj.iv)}, await settingsKey(env), decodeBytes(obj.data));
+  const values = JSON.parse(new TextDecoder().decode(plaintext));
+  return Object.fromEntries(SETTINGS_FIELDS.filter(k=>typeof values[k]==="string").map(k=>[k,values[k]]));
+}
+async function writeSettings(env, values) {
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext=await crypto.subtle.encrypt({name:"AES-GCM",iv}, await settingsKey(env), new TextEncoder().encode(JSON.stringify(values)));
+  await env.SETTINGS_STORE.put("settings:v1",JSON.stringify({v:1,iv:encodeBytes(iv),data:encodeBytes(new Uint8Array(ciphertext))}));
+}
+function settingsRequestAllowed(request) {
+  const origin=request.headers.get("Origin");
+  return origin === new URL(request.url).origin && request.headers.get("Content-Type")?.toLowerCase().startsWith("application/json");
+}
+async function settingsApi(request,env,config) {
+  if (request.method === "GET") {
+    const fields=Object.fromEntries(SETTINGS_FIELDS.map(k=>[k,{configured:Boolean(config[k]),source:config[k] ? (env[k] ? "Cloudflare Secret / Settings" : "Settings") : "none"}]));
+    return jsonResponse({success:true,storageReady:settingsAvailable(env),fields,dropboxConnected:Boolean(env.SETTINGS_STORE && await env.SETTINGS_STORE.get("refresh_token"))});
+  }
+  if (request.method !== "POST") return apiError("Metodo non consentito",405);
+  if (!settingsRequestAllowed(request)) return apiError("Origine o formato richiesta non valido",403);
+  if (!settingsAvailable(env)) return apiError("Configura SETTINGS_STORE e SETTINGS_ENCRYPTION_KEY in Cloudflare",503);
+  let body;
+  try { body=await request.json(); } catch { return apiError("JSON non valido",400); }
+  if (!body || typeof body!=="object" || Array.isArray(body) || !SETTINGS_FIELDS.includes(body.field)) return apiError("Campo non consentito",400);
+  if (typeof body.value!=="string" || body.value.length>4096 || (body.value && body.value.trim()!==body.value)) return apiError("Valore non valido",400);
+  if (body.value.length===0) return apiError("Inserisci un valore. La rimozione non e' disponibile in questa versione.",400);
+  const values=await readSettings(env);
+  values[body.field]=body.value;
+  await writeSettings(env,values);
+  return jsonResponse({success:true,field:body.field,configured:true});
+}
+
+async function writeSecretKV(env,key,value) {
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const data=await crypto.subtle.encrypt({name:"AES-GCM",iv},await settingsKey(env),new TextEncoder().encode(value));
+ await env.SETTINGS_STORE.put(key,JSON.stringify({v:1,iv:encodeBytes(iv),data:encodeBytes(new Uint8Array(data))}));
+}
+async function readSecretKV(env,key) {
+ const raw=await env.SETTINGS_STORE.get(key);
+ if(!raw)return null;
+ const item=JSON.parse(raw);
+ if(item.v!==1)throw new Error("Formato token Dropbox non valido");
+ const decoded=await crypto.subtle.decrypt({name:"AES-GCM",iv:decodeBytes(item.iv)},await settingsKey(env),decodeBytes(item.data));
+ return new TextDecoder().decode(decoded);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+    // Settings in KV override existing runtime secrets only when a field is explicitly saved.
+    // Dropbox OAuth uses the same KV for state and refresh token.
+    let stored;
+    try { stored = await readSettings(env); }
+    catch (e) { console.error("Settings decrypt failed:",e.name); return apiError("Impostazioni non leggibili: controlla la chiave di cifratura",503); }
+    const runtimeEnv = {...env,...stored,DROPBOX_AUTH:env.SETTINGS_STORE || env.DROPBOX_AUTH};
+    if (path === "/api/settings") return settingsApi(request,env,runtimeEnv);
+    if (request.method === "GET" && path === "/api/dropbox/connect") return startDropboxOAuth(request, runtimeEnv);
+    if (request.method === "GET" && path === "/api/dropbox/callback") return finishDropboxOAuth(request, runtimeEnv);
+    if (request.method === "GET" && path === "/api/dropbox/status") return getDropboxStatus(runtimeEnv);
+    if (request.method === "POST" && path === "/api/dropbox/check") return settingsRequestAllowed(request) ? checkDropboxFiles(request, runtimeEnv) : apiError("Origine non valida",403);
     if (request.method === "POST" && path === "/api/igpsport/sync-missing") {
-      return syncMissingFits(request, env);
+      return syncMissingFits(request, runtimeEnv);
     }
     if (request.method === "POST" && path === "/api/igpsport/upload-test") {
-      return uploadSingleTestFIT(request, env);
+      return uploadSingleTestFIT(request, runtimeEnv);
     }
     if (request.method === "GET") {
-      if (path === "/api/status") return getStatus(env);
-      if (path === "/api/activities") return getIntervalsActivities(url, env);
-      if (path === "/api/planned") return getIntervalsPlanned(url, env);
-      if (path === "/api/igpsport/activities") return getIGPSPORTActivities(url, env);
-      if (path === "/api/igpsport/fields") return getIGPSPORTFields(env);
-      if (path === "/api/igpsport/fit-check") return checkIGPSPORTFit(env);
-      if (path === "/api/igpsport/fit-download") return downloadTestFIT(env, url);
-      if (path === "/api/compare") return getIGPSPORTComparison(url, env);
+      if (path === "/api/status") return getStatus(runtimeEnv);
+      if (path === "/api/activities") return getIntervalsActivities(url, runtimeEnv);
+      if (path === "/api/planned") return getIntervalsPlanned(url, runtimeEnv);
+      if (path === "/api/igpsport/activities") return getIGPSPORTActivities(url, runtimeEnv);
+      if (path === "/api/igpsport/fields") return getIGPSPORTFields(runtimeEnv);
+      if (path === "/api/igpsport/fit-check") return checkIGPSPORTFit(runtimeEnv);
+      if (path === "/api/igpsport/fit-download") return downloadTestFIT(runtimeEnv, url);
+      if (path === "/api/compare") return getIGPSPORTComparison(url, runtimeEnv);
     }
     if (path.startsWith("/api/")) return apiError("Funzione non implementata", 501);
-    if (env.ASSETS) return env.ASSETS.fetch(request);
+    if (runtimeEnv.ASSETS) return runtimeEnv.ASSETS.fetch(request);
     return apiError("Binding ASSETS mancante", 503);
   }
 };
