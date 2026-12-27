@@ -1120,7 +1120,94 @@ async function plannedRange(url,env){
   if(!r.ok)return r;
   const events=await r.json();if(!Array.isArray(events))return apiError("Calendario non valido",502);
   const types=new Set(["Ride","VirtualRide","MountainBikeRide","GravelRide","EBikeRide","EMountainBikeRide","TrackRide","Cyclocross"]);
-  return jsonResponse({success:true,events:events.filter(e=>e.category==="WORKOUT"&&types.has(e.type)).map(e=>({id:e.id,name:e.name||"Allenamento",date:e.start_date_local,type:e.type,description:e.description||"",duration:e.workout_doc?.duration??null,steps:e.workout_doc?.steps?.length??0,structured:Boolean(e.workout_doc?.steps?.length)}))});
+  return jsonResponse({success:true,events:events.filter(e=>e.category==="WORKOUT"&&types.has(e.type)).map(e=>({id:e.id,name:e.name||"Allenamento",date:e.start_date_local,type:e.type,description:e.description||"",duration:e.workout_doc?.duration??null,steps:e.workout_doc?.steps?.length??0,workout_doc:e.workout_doc||null,structured:Boolean(e.workout_doc?.steps?.length)}))});
+}
+
+
+// V10.1: planned workout transfer, one workout per manual click.
+const IGPS_WORKOUT_LIST = IGPSPORT_API + "mobile/api/WorkOut/CustomWorkout";
+const IGPS_WORKOUT_EDIT = IGPSPORT_API + "mobile/api/WorkOut/EditCustomWorkOut";
+function workoutRangeValid(from,to){
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(from||"")||!/^\d{4}-\d{2}-\d{2}$/.test(to||""))return false;
+ const a=Date.parse(from+"T00:00:00Z"),b=Date.parse(to+"T00:00:00Z");return Number.isFinite(a)&&Number.isFinite(b)&&b>=a&&b-a<=30*86400000;
+}
+async function fetchIgpWorkouts(env){
+ const token=await igpsportLogin(env);
+ const all=[];
+ for(let page=1;page<=10;page++){
+  const u=new URL(IGPS_WORKOUT_LIST);u.searchParams.set("PageIndex",String(page));u.searchParams.set("PageSize","50");
+  const r=await fetch(u,{headers:{Authorization:"Bearer "+token,Accept:"application/json"},redirect:"manual",signal:AbortSignal.timeout(20000)});
+  if(!r.ok)throw Error("iGPSPORT workout list HTTP "+r.status);
+  const d=await r.json();if(d.code!==0||!Array.isArray(d.data?.items))throw Error("iGPSPORT workout list non compatibile");
+  all.push(...d.data.items);if(d.data.items.length<50)break;
+ }
+ return {token,items:all};
+}
+function num(v){const n=Number(v);return v!==null&&v!==undefined&&v!==""&&Number.isFinite(n)?n:null}
+function rangeTarget(raw,unit,withValue=false){
+ if(!raw||typeof raw!=="object")return null;
+ let lo=num(raw.start)??num(raw.value),hi=num(raw.end)??num(raw.value);
+ if(lo===null&&hi===null)return null;
+ lo=Math.round(lo??hi);hi=Math.round(hi??lo);if(lo>hi)[lo,hi]=[hi,lo];
+ return {...(withValue?{value:0}:{}),unit,minValue:lo,maxValue:hi};
+}
+function mapIgpStep(s,i,depth=0){
+ if(!s||typeof s!=="object"||depth>6)return null;
+ if(s.reps&&Array.isArray(s.steps)&&s.steps.length){
+  const reps=num(s.reps);if(!Number.isInteger(reps)||reps<1||reps>100)return null;
+  const children=s.steps.map((x,j)=>mapIgpStep(x,j+1,depth+1));if(children.some(x=>!x))return null;
+  return {type:"Repetition",name:String(s.text||"Ripetizione "+i).slice(0,64),uuid:crypto.randomUUID(),intensityClass:"Active",openDuration:"false",length:{unit:"Repetition",value:reps},steps:children};
+ }
+ const open=Boolean(s.until_lap_press);
+ const dur=num(s.duration);if(!open&&(!Number.isInteger(dur)||dur<=0||dur>86400))return null;
+ const intensity=String(s.intensity||"").toLowerCase();
+ const intensityClass=s.warmup||intensity==="warmup"?"WarmUp":s.cooldown||intensity==="cooldown"?"CoolDown":["rest","recovery"].includes(intensity)?"Rest":"Active";
+ const mapped={type:"Step",name:String(s.text||"Step "+i).slice(0,64),uuid:crypto.randomUUID(),intensityClass,openDuration:open?"true":"false"};
+ if(!open)mapped.length={unit:"Second",value:dur};
+ const power=s._power&&typeof s._power==="object"?rangeTarget(s._power,"PowerCustom",true):rangeTarget(s.power,s.power?.units?.toLowerCase()==="%ftp"?"PercentOfFTP":"PowerCustom",s.power?.units?.toLowerCase()!=="%ftp");
+ const hr=rangeTarget(s._hr||s.hr,"HeartRateCustom");
+ if(power)mapped.intensityTarget=power;else if(hr)mapped.intensityTarget=hr;
+ const cadence=rangeTarget(s.cadence,"Cadence");if(cadence)mapped.cadenceTarget=cadence;
+ return mapped;
+}
+function workoutDuration(steps){let total=0;for(const s of steps){if(s.type==="Repetition")total+=Number(s.length?.value||0)*workoutDuration(s.steps||[]);else if(s.openDuration!=="true")total+=Number(s.length?.value||0)}return total}
+async function workoutStatus(request,env){
+ if(!env.SETTINGS_STORE)return apiError("SETTINGS_STORE mancante",503);
+ try{
+  const live=await fetchIgpWorkouts(env);const mapped={};
+  for(const item of live.items){const id=String(item.workoutId??item.id??"");if(id)mapped[id]=String(item.title??item.name??"")}
+  return jsonResponse({success:true,items:live.items.map(x=>({id:x.workoutId??x.id,title:x.title??x.name??""}))});
+ }catch(e){console.error("Workout status",e.name);return apiError("Elenco allenamenti iGPSPORT non disponibile: "+e.message,502)}
+}
+async function importWorkout(request,env){
+ if(!settingsRequestAllowed(request))return apiError("Origine non valida",403);
+ if(!env.SETTINGS_STORE)return apiError("SETTINGS_STORE mancante",503);
+ let body;try{body=await request.json()}catch{return apiError("JSON non valido",400)}
+ if(!workoutRangeValid(body?.from,body?.to)||!/^\d+$/.test(String(body?.eventId||""))||body?.conferma!=="IMPORTA WORKOUT")return apiError("Richiesta non valida",400);
+ const r=await intervalsRequest("/athlete/0/events?oldest="+body.from+"&newest="+body.to,env);
+ if(!r.ok)return apiError("Calendario Intervals non disponibile",502);
+ const events=await r.json();if(!Array.isArray(events))return apiError("Calendario non valido",502);
+ const e=events.find(x=>String(x.id)===String(body.eventId)&&x.category==="WORKOUT"&&["Ride","VirtualRide","MountainBikeRide","GravelRide","EBikeRide","EMountainBikeRide","TrackRide","Cyclocross"].includes(x.type));
+ if(!e||!Array.isArray(e.workout_doc?.steps)||!e.workout_doc.steps.length)return apiError("Allenamento strutturato non trovato",404);
+ const structure=e.workout_doc.steps.map((s,i)=>mapIgpStep(s,i+1));
+ if(structure.some(x=>!x))return apiError("Passaggi non convertibili: nessun upload",422);
+ try{
+  const live=await fetchIgpWorkouts(env);
+  const key="workout:event:"+String(e.id);
+  const saved=await env.SETTINGS_STORE.get(key);
+  const ids=new Set(live.items.map(x=>String(x.workoutId??x.id??"")));
+  if(saved&&ids.has(saved))return jsonResponse({success:true,stato:"gia_presente",workoutId:saved});
+  const title=String(e.name||"Allenamento").slice(0,64);
+  if(live.items.some(x=>String(x.title??x.name??"").trim().toLowerCase()===title.trim().toLowerCase()))return apiError("Esiste gia' un allenamento con questo nome su iGPSPORT. Verifica manualmente per evitare duplicati.",409);
+  const duration=num(e.workout_doc.duration);const totalTime=duration&&duration>0?Math.round(duration):workoutDuration(structure);
+  const payload={data:{title,description:String(e.workout_doc.description||e.description||"").slice(0,500),totalTime,workoutType:"bike",sportBigType:1,allowDeletion:true,structure}};
+  const upload=await fetch(IGPS_WORKOUT_EDIT,{method:"POST",headers:{Authorization:"Bearer "+live.token,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(payload),redirect:"manual",signal:AbortSignal.timeout(30000)});
+  if(!upload.ok)return apiError("iGPSPORT ha rifiutato l'importazione",502,{httpStatus:upload.status});
+  const result=await upload.json();const id=result?.data?.workoutId;
+  if(result?.code!==0||!id)return apiError("Importazione non confermata da iGPSPORT",502);
+  await env.SETTINGS_STORE.put(key,String(id));
+  return jsonResponse({success:true,stato:"importato",workoutId:id});
+ }catch(err){console.error("Workout import failed",err.name);return apiError("Importazione non riuscita: "+err.message,502)}
 }
 
 export default {
@@ -1134,6 +1221,8 @@ export default {
     catch (e) { console.error("Settings decrypt failed:",e.name); return apiError("Impostazioni non leggibili: controlla la chiave di cifratura",503); }
     const runtimeEnv = {...env,...stored,DROPBOX_AUTH:env.SETTINGS_STORE || env.DROPBOX_AUTH};
     if (request.method === "POST" && path === "/api/dropbox/backup") return backupDropbox(request,runtimeEnv);
+    if (request.method === "GET" && path === "/api/workouts/status") return workoutStatus(request,runtimeEnv);
+    if (request.method === "POST" && path === "/api/workouts/import") return importWorkout(request,runtimeEnv);
     if (path === "/api/settings") return settingsApi(request,env,runtimeEnv);
     if (request.method === "GET" && path === "/api/dropbox/connect") return startDropboxOAuth(request, runtimeEnv);
     if (request.method === "GET" && path === "/api/dropbox/callback") return finishDropboxOAuth(request, runtimeEnv);
