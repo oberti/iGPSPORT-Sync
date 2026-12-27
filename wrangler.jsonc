@@ -5,5 +5,11 @@
   "assets": {
     "directory": "./public",
     "binding": "ASSETS"
-  }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "SETTINGS_STORE",
+      "id": "5544fb0daf2b40cd896799f9a5b016d5"
+    }
+  ]
 }
