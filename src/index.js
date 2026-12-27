@@ -1,4 +1,4 @@
-// iGPSPORT Sync V5.1 - DOWNLOAD FIT - Cloudflare Worker - SOLA LETTURA
+// iGPSPORT Sync V5.1 - DOWNLOAD FIT (nome originale) - Cloudflare Worker - SOLA LETTURA
 // Conserva gli endpoint Intervals.icu e iGPSPORT gia' funzionanti.
 const INTERVALS_API = "https://intervals.icu/api/v1";
 const IGPSPORT_API = "https://prod.eu.igpsport.com/service/";
@@ -380,7 +380,7 @@ async function downloadTestFIT(env) {
       status: 200,
       headers: {
         "Content-Type": "application/vnd.ant.fit",
-        "Content-Disposition": 'attachment; filename="iGPSPORT_300049279_2026-12-27.fit"',
+        "Content-Disposition": 'attachment; filename="ride-0-2026-12-27-09-00-32.fit"',
         "Content-Length": String(total),
         "Cache-Control": "no-store, private",
         "X-Content-Type-Options": "nosniff"
