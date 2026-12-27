@@ -199,7 +199,7 @@ async function getIGPSPORTActivities(url, env) {
   try {
     const limit = getNumber(url, "limit", 20, 1000);
     const activities = (await fetchIGPSPORTActivities(limit, env)).map(normalizeActivity);
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "9.0", total: activities.length, activities });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "9.2", total: activities.length, activities });
   } catch (error) {
     console.error("iGPSPORT error:", error.name, error.message);
     return apiError("Lettura iGPSPORT non riuscita", 502, { tipo: error.name, dettaglio: "Controlla i log Cloudflare" });
@@ -217,7 +217,7 @@ async function getIGPSPORTFields(env) {
         valorizzato: value !== null && value !== undefined && value !== ""
       };
     });
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "9.0", diagnostic: "nomi_campi", fields });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "9.2", diagnostic: "nomi_campi", fields });
   } catch (error) {
     console.error("iGPSPORT fields error:", error.name, error.message);
     return apiError("Diagnostica iGPSPORT non riuscita");
@@ -261,7 +261,7 @@ async function checkIGPSPORTFit(env) {
     return jsonResponse({
       success: validLink,
       source: "iGPSPORT",
-      version: "9.0",
+      version: "9.2",
       rideId,
       fase: "getDownloadUrl",
       apiCode: typeof result?.code === "number" ? result.code : null,
@@ -654,7 +654,7 @@ async function getIGPSPORTComparison(url, env) {
   try {
     const raw = await fetchIGPSPORTActivities(offsetRaw + limit, env);
     const igpsport = raw.slice(offsetRaw, offsetRaw + limit).map(normalizeActivity);
-    if (!igpsport.length) return jsonResponse({ success: true, version: "9.0", total: 0, activities: [] });
+    if (!igpsport.length) return jsonResponse({ success: true, version: "9.2", total: 0, activities: [] });
     const days = igpsport.map(a => isoDay(a.data)).filter(Boolean).sort();
     if (!days.length) return apiError("Date iGPSPORT non riconosciute");
     const oldest = new Date(days[0] + "T00:00:00Z");
@@ -685,7 +685,7 @@ async function getIGPSPORTComparison(url, env) {
     };
     for (const a of activities) counts[a.confronto]++;
     return jsonResponse({
-      success: true, version: "9.0", mode: "sola lettura",
+      success: true, version: "9.2", mode: "sola lettura",
       limit, offset: offsetRaw, total: activities.length,
       intervallo: { oldest: formatDate(oldest), newest: formatDate(newest) },
       counts, activities,
@@ -851,7 +851,7 @@ async function syncMissingFits(request, env) {
   }
   return jsonResponse({
     success: results.every(r => r.stato !== "errore"),
-    version: "9.0", mode: "manuale", offset,
+    version: "9.2", mode: "manuale", offset,
     analizzati: data.activities.length,
     mancantiPrimaDelCaricamento: missing.length,
     caricati: results.filter(r => r.stato === "caricato").length,
@@ -867,7 +867,7 @@ async function syncMissingFits(request, env) {
 // I refresh token non sono mai inviati al browser o ai log.
 // Per ora solo controllo dei file, nessun upload Dropbox.
 // ======================================================
-const DROPBOX_FOLDER = "/iGPSPORT-FIT";
+const DROPBOX_FOLDER = "/Fit files";
 function dropboxReady(env) {
   return Boolean(env.DROPBOX_AUTH && env.DROPBOX_APP_KEY && env.DROPBOX_APP_SECRET);
 }
@@ -976,11 +976,75 @@ async function checkDropboxFiles(request, env) {
 
 function getStatus(env) {
   return jsonResponse({
-    application: "iGPSPORT Sync", version: "9.0",
+    application: "iGPSPORT Sync", version: "9.2",
     intervals: env.INTERVALS_API_KEY ? "configurato" : "non configurato",
     igpsport: env.IGPSPORT_USERNAME && env.IGPSPORT_PASSWORD ? "configurato" : "non configurato",
     dropbox: dropboxReady(env) ? "configurato" : "non collegato", mode: "sola lettura"
   });
+}
+
+
+// V9.2: backup manuale dei FIT originali in /Fit files (Full Dropbox).
+// Il browser invia solo offset e limit; il server determina gli ID dalla lista iGPSPORT.
+async function dropboxMetadata(token, filename) {
+  const r=await fetch("https://api.dropboxapi.com/2/files/get_metadata",{
+    method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+    body:JSON.stringify({path:DROPBOX_FOLDER+"/"+filename}),redirect:"manual",signal:AbortSignal.timeout(15000)
+  });
+  if(r.ok){const d=await r.json();return d[".tag"]==="file"?"presente":"incerto";}
+  if(r.status===409){let d;try{d=await r.json()}catch{};return d?.error?.[".tag"]==="path" && d.error.path?.[".tag"]==="not_found"?"mancante":"incerto";}
+  return "incerto";
+}
+async function backupDropbox(request,env) {
+  if(!settingsRequestAllowed(request))return apiError("Origine non valida",403);
+  if(!dropboxReady(env))return apiError("Dropbox non configurato",503);
+  let body;try{body=await request.json()}catch{return apiError("JSON non valido",400)}
+  const limit=Number(body?.limit),offset=Number(body?.offset);
+  if(!Number.isInteger(limit)||limit<1||limit>5||!Number.isInteger(offset)||offset<0||offset>95||offset+limit>100||body?.conferma!=="BACKUP DROPBOX")return apiError("Intervallo non valido",400);
+  let token;
+  try{token=await getDropboxAccessToken(env)}catch{return apiError("Autorizzazione Dropbox non valida",502)}
+  if(!token)return apiError("Dropbox non collegato",409);
+  // Non usiamo Intervals per decidere i backup: anche i FIT gia' presenti in Intervals vanno archiviati.
+  const listUrl=new URL(request.url);listUrl.searchParams.set("limit",String(limit));listUrl.searchParams.set("offset",String(offset));
+  listUrl.searchParams.set("limit",String(offset+limit));
+  const listResponse=await getIGPSPORTActivities(listUrl,env);
+  if(!listResponse.ok)return apiError("Elenco iGPSPORT non disponibile; nessun backup",502);
+  const list=await listResponse.json();
+  const all=Array.isArray(list.activities)?list.activities:Array.isArray(list.data)?list.data:null;
+  const activities=all?.slice(offset,offset+limit);
+  if(!activities)return apiError("Formato elenco iGPSPORT non riconosciuto",502);
+  const results=[];
+  for(const a of activities){
+    const id=a.id??a.rideId;
+    try{
+      if(!/^[1-9][0-9]{0,14}$/.test(String(id)))throw Error("ID non valido");
+      const fitUrl=new URL(request.url);fitUrl.searchParams.set("id",String(id));
+      const fit=await downloadTestFIT(env,fitUrl);
+      if(!fit.ok)throw Error("FIT non scaricabile");
+      const disposition=fit.headers.get("Content-Disposition")||"";
+      const match=disposition.match(/filename="(ride-0-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.fit)"/i);
+      if(!match)throw Error("Nome FIT non valido");
+      const filename=match[1];
+      const existing=await dropboxMetadata(token,filename);
+      if(existing==="presente"){results.push({rideId:id,filename,stato:"gia_presente"});continue}
+      if(existing!=="mancante")throw Error("Impossibile verificare duplicati Dropbox");
+      const bytes=await fit.arrayBuffer();
+      if(bytes.byteLength<14||bytes.byteLength>MAX_FIT_BYTES)throw Error("Dimensione FIT non valida");
+      const upload=await fetch("https://content.dropboxapi.com/2/files/upload",{
+        method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/octet-stream",
+          "Dropbox-API-Arg":JSON.stringify({path:DROPBOX_FOLDER+"/"+filename,mode:"add",autorename:false,strict_conflict:true,mute:true})},
+        body:bytes,redirect:"manual",signal:AbortSignal.timeout(30000)
+      });
+      if(upload.ok){results.push({rideId:id,filename,stato:"caricato"});continue}
+      // Un conflitto puo' significare upload concorrente: ricontrolla, non sovrascrivere.
+      if(upload.status===409 && await dropboxMetadata(token,filename)==="presente"){
+        results.push({rideId:id,filename,stato:"gia_presente"});continue;
+      }
+      throw Error("Upload Dropbox HTTP "+upload.status);
+    }catch(e){console.error("Dropbox backup failed",String(id),e.name);results.push({rideId:id,stato:"errore",messaggio:e.message})}
+  }
+  return jsonResponse({success:true,analizzati:activities.length,caricati:results.filter(x=>x.stato==="caricato").length,
+    saltati:results.filter(x=>x.stato==="gia_presente").length,errori:results.filter(x=>x.stato==="errore").length,risultati:results});
 }
 
 // SETTINGS: AES-256-GCM, encrypted KV; no secret values returned to clients.
@@ -1056,6 +1120,7 @@ export default {
     try { stored = await readSettings(env); }
     catch (e) { console.error("Settings decrypt failed:",e.name); return apiError("Impostazioni non leggibili: controlla la chiave di cifratura",503); }
     const runtimeEnv = {...env,...stored,DROPBOX_AUTH:env.SETTINGS_STORE || env.DROPBOX_AUTH};
+    if (request.method === "POST" && path === "/api/dropbox/backup") return backupDropbox(request,runtimeEnv);
     if (path === "/api/settings") return settingsApi(request,env,runtimeEnv);
     if (request.method === "GET" && path === "/api/dropbox/connect") return startDropboxOAuth(request, runtimeEnv);
     if (request.method === "GET" && path === "/api/dropbox/callback") return finishDropboxOAuth(request, runtimeEnv);
