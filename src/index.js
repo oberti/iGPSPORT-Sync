@@ -1,4 +1,4 @@
-// iGPSPORT Sync V7 - DASHBOARD SOLA LETTURA - Cloudflare Worker - SOLA LETTURA
+// iGPSPORT Sync V8 - UPLOAD MANUALE SINGOLO FIT - Cloudflare Worker - SOLA LETTURA
 // Conserva gli endpoint Intervals.icu e iGPSPORT gia' funzionanti.
 const INTERVALS_API = "https://intervals.icu/api/v1";
 const IGPSPORT_API = "https://prod.eu.igpsport.com/service/";
@@ -199,7 +199,7 @@ async function getIGPSPORTActivities(url, env) {
   try {
     const limit = getNumber(url, "limit", 20, 1000);
     const activities = (await fetchIGPSPORTActivities(limit, env)).map(normalizeActivity);
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "7.0", total: activities.length, activities });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "8.0", total: activities.length, activities });
   } catch (error) {
     console.error("iGPSPORT error:", error.name, error.message);
     return apiError("Lettura iGPSPORT non riuscita", 502, { tipo: error.name, dettaglio: "Controlla i log Cloudflare" });
@@ -217,7 +217,7 @@ async function getIGPSPORTFields(env) {
         valorizzato: value !== null && value !== undefined && value !== ""
       };
     });
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "7.0", diagnostic: "nomi_campi", fields });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "8.0", diagnostic: "nomi_campi", fields });
   } catch (error) {
     console.error("iGPSPORT fields error:", error.name, error.message);
     return apiError("Diagnostica iGPSPORT non riuscita");
@@ -261,7 +261,7 @@ async function checkIGPSPORTFit(env) {
     return jsonResponse({
       success: validLink,
       source: "iGPSPORT",
-      version: "7.0",
+      version: "8.0",
       rideId,
       fase: "getDownloadUrl",
       apiCode: typeof result?.code === "number" ? result.code : null,
@@ -650,7 +650,7 @@ async function getIGPSPORTComparison(url, env) {
   try {
     const raw = await fetchIGPSPORTActivities(limit, env);
     const igpsport = raw.map(normalizeActivity);
-    if (!igpsport.length) return jsonResponse({ success: true, version: "7.0", total: 0, activities: [] });
+    if (!igpsport.length) return jsonResponse({ success: true, version: "8.0", total: 0, activities: [] });
     const days = igpsport.map(a => isoDay(a.data)).filter(Boolean).sort();
     if (!days.length) return apiError("Date iGPSPORT non riconosciute");
     const oldest = new Date(days[0] + "T00:00:00Z");
@@ -681,7 +681,7 @@ async function getIGPSPORTComparison(url, env) {
     };
     for (const a of activities) counts[a.confronto]++;
     return jsonResponse({
-      success: true, version: "7.0", mode: "sola lettura",
+      success: true, version: "8.0", mode: "sola lettura",
       limit, total: activities.length,
       intervallo: { oldest: formatDate(oldest), newest: formatDate(newest) },
       counts, activities,
@@ -693,9 +693,82 @@ async function getIGPSPORTComparison(url, env) {
   }
 }
 
+
+// ======================================================
+// V8: caricamento ESPLICITO di un solo FIT di prova.
+// Solo ride ID 300049279; nessun caricamento automatico o batch.
+// Ricontrolla external_id subito prima dell'upload.
+// ======================================================
+async function uploadSingleTestFIT(request, env) {
+  const origin = new URL(request.url).origin;
+  if (request.headers.get("Origin") !== origin) {
+    return apiError("Origine richiesta non autorizzata", 403);
+  }
+  if (!(request.headers.get("Content-Type") || "").startsWith("application/json")) {
+    return apiError("Content-Type non valido", 415);
+  }
+  let body;
+  try { body = await request.json(); } catch (_) { return apiError("JSON non valido", 400); }
+  if (String(body?.rideId) !== "300049279" || body?.conferma !== "CARICA FIT 300049279") {
+    return apiError("Conferma esplicita mancante o ID non autorizzato", 400);
+  }
+  if (!env.INTERVALS_API_KEY) return apiError("INTERVALS_API_KEY mancante", 503);
+  try {
+    // Recupero del FIT usando il percorso gia' verificato; nessun altro rideId ammesso.
+    const fitUrl = new URL(request.url);
+    fitUrl.searchParams.set("id", "300049279");
+    const fitResponse = await downloadTestFIT(env, fitUrl);
+    if (!fitResponse.ok || !fitResponse.headers.get("Content-Disposition")) {
+      return apiError("FIT non scaricabile o non valido; upload annullato", 502);
+    }
+    const disposition = fitResponse.headers.get("Content-Disposition") || "";
+    const match = disposition.match(/filename="(ride-0-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.fit)"/i);
+    if (!match) return apiError("Nome FIT originale non riconosciuto", 502);
+    const filename = match[1];
+    const date = filename.slice(7, 17);
+    const oldest = new Date(date + "T00:00:00Z");
+    oldest.setUTCDate(oldest.getUTCDate() - 1);
+    const newest = new Date(date + "T00:00:00Z");
+    newest.setUTCDate(newest.getUTCDate() + 1);
+    const existing = await intervalsRequest(
+      `/athlete/0/activities?oldest=${formatDate(oldest)}&newest=${formatDate(newest)}`, env
+    );
+    if (!existing.ok) return apiError("Controllo duplicati Intervals non riuscito; upload annullato", 502);
+    const list = await existing.json();
+    if (!Array.isArray(list)) return apiError("Formato attività Intervals non valido", 502);
+    const duplicate = list.find(a => String(a.external_id ?? a.externalId ?? "").toLowerCase() === filename.toLowerCase());
+    if (duplicate) return jsonResponse({
+      success: false, stato: "gia_presente", filename, intervalsId: duplicate.id ?? null,
+      message: "FIT già presente: nessun upload eseguito"
+    }, 409);
+    const bytes = await fitResponse.arrayBuffer();
+    const form = new FormData();
+    form.append("file", new Blob([bytes], { type: "application/octet-stream" }), filename);
+    const params = new URLSearchParams({ name: filename, external_id: filename });
+    const response = await fetch(INTERVALS_API + "/athlete/0/activities?" + params, {
+      method: "POST",
+      headers: { Authorization: "Basic " + btoa("API_KEY:" + env.INTERVALS_API_KEY), Accept: "application/json" },
+      body: form,
+      redirect: "manual",
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!response.ok) return apiError("Intervals.icu ha rifiutato il caricamento", 502, { httpStatus: response.status });
+    let result = null;
+    try { result = await response.json(); } catch (_) { /* Risposta senza JSON */ }
+    return jsonResponse({
+      success: true, stato: "caricato", filename, rideId: 300049279,
+      intervalsId: result?.activities?.[0]?.id ?? result?.id ?? null,
+      message: "FIT inviato a Intervals.icu. Ricontrolla il calendario."
+    });
+  } catch (error) {
+    console.error("Manual FIT upload error:", error.name);
+    return apiError("Caricamento FIT non riuscito", 502, { tipo: error.name });
+  }
+}
+
 function getStatus(env) {
   return jsonResponse({
-    application: "iGPSPORT Sync", version: "7.0",
+    application: "iGPSPORT Sync", version: "8.0",
     intervals: env.INTERVALS_API_KEY ? "configurato" : "non configurato",
     igpsport: env.IGPSPORT_USERNAME && env.IGPSPORT_PASSWORD ? "configurato" : "non configurato",
     dropbox: "non collegato", mode: "sola lettura"
@@ -705,6 +778,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (request.method === "POST" && path === "/api/igpsport/upload-test") {
+      return uploadSingleTestFIT(request, env);
+    }
     if (request.method === "GET") {
       if (path === "/api/status") return getStatus(env);
       if (path === "/api/activities") return getIntervalsActivities(url, env);
