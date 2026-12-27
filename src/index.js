@@ -1,4 +1,4 @@
-// iGPSPORT Sync V6.1 - CONTROLLO SORGENTE - Cloudflare Worker - SOLA LETTURA
+// iGPSPORT Sync V6.2 - CONFRONTO EXTERNAL_ID - Cloudflare Worker - SOLA LETTURA
 // Conserva gli endpoint Intervals.icu e iGPSPORT gia' funzionanti.
 const INTERVALS_API = "https://intervals.icu/api/v1";
 const IGPSPORT_API = "https://prod.eu.igpsport.com/service/";
@@ -199,7 +199,7 @@ async function getIGPSPORTActivities(url, env) {
   try {
     const limit = getNumber(url, "limit", 20, 1000);
     const activities = (await fetchIGPSPORTActivities(limit, env)).map(normalizeActivity);
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "6.1", total: activities.length, activities });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "6.2", total: activities.length, activities });
   } catch (error) {
     console.error("iGPSPORT error:", error.name, error.message);
     return apiError("Lettura iGPSPORT non riuscita", 502, { tipo: error.name, dettaglio: "Controlla i log Cloudflare" });
@@ -217,7 +217,7 @@ async function getIGPSPORTFields(env) {
         valorizzato: value !== null && value !== undefined && value !== ""
       };
     });
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "6.1", diagnostic: "nomi_campi", fields });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "6.2", diagnostic: "nomi_campi", fields });
   } catch (error) {
     console.error("iGPSPORT fields error:", error.name, error.message);
     return apiError("Diagnostica iGPSPORT non riuscita");
@@ -261,7 +261,7 @@ async function checkIGPSPORTFit(env) {
     return jsonResponse({
       success: validLink,
       source: "iGPSPORT",
-      version: "6.1",
+      version: "6.2",
       rideId,
       fase: "getDownloadUrl",
       apiCode: typeof result?.code === "number" ? result.code : null,
@@ -546,59 +546,111 @@ function sourceInfo(a) {
   else if (sourceText) origine = "altra";
   return { origine, metadata };
 }
-function compareOne(igp, intervals) {
+function fitFilenameFromExternalId(a) {
+  const external = a.external_id ?? a.externalId;
+  if (typeof external !== "string") return null;
+  const filename = external.split(/[\\/]/).pop();
+  return /^ride-0-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.fit$/i.test(filename)
+    ? filename.toLowerCase() : null;
+}
+function compareOne(igp, intervals, originalFilename = null, fitError = null) {
   const day = isoDay(igp.data);
-  const id = String(igp.id);
-  const igpDistance = finiteNumber(igp.distanzaKm);
-  const igpSeconds = finiteNumber(igp.tempoMovimento);
-  const candidates = intervals.filter(a => {
-    if (intervalsStartDay(a) !== day) return false;
-    const d = intervalsDistanceKm(a);
-    const t = intervalsMovingSeconds(a);
-    return isNear(igpDistance, d, 0.5, 0.03) ||
-      (isNear(igpSeconds, t, 180, 0.08) && isNear(igpDistance, d, 1, 0.05));
-  });
-  const exact = intervals.filter(a => {
-    const external = String(a.external_id ?? a.externalId ?? "");
-    return external !== "" &&
-      (external === id || external === `igpsport:${id}` || external === `igpsport-${id}`);
-  });
-  const selected = exact.length ? exact : candidates;
-  const match = selected[0] ?? null;
-  const info = match ? sourceInfo(match) : null;
-  let confronto = "non_trovato";
-  let motivazione = "Nessuna corrispondenza individuata nei dati Intervals consultati";
-  if (exact.length) {
-    confronto = "id_compatibile";
-    motivazione = "ID esterno compatibile con iGPSPORT; verificare origine effettiva del file";
-  } else if (candidates.length && candidates.some(a => sourceInfo(a).origine === "strava")) {
+  const d = finiteNumber(igp.distanzaKm);
+  const seconds = finiteNumber(igp.tempoMovimento);
+  const exact = originalFilename ? intervals.find(a =>
+    String(a.external_id ?? a.externalId ?? "").toLowerCase() === originalFilename.toLowerCase()
+  ) : null;
+  const candidates = intervals.filter(a =>
+    intervalsStartDay(a) === day &&
+    (isNear(d, intervalsDistanceKm(a), 0.5, 0.03) ||
+     (isNear(seconds, intervalsMovingSeconds(a), 180, 0.08) &&
+      isNear(d, intervalsDistanceKm(a), 1, 0.05)))
+  );
+  const candidate = exact ?? candidates[0] ?? null;
+  const source = candidate ? sourceInfo(candidate) : null;
+  let confronto, motivazione;
+  if (exact) {
+    confronto = "fit_originale_presente";
+    motivazione = "external_id identico al nome FIT letto dal file iGPSPORT";
+  } else if (fitError) {
+    confronto = "verifica_fit_non_riuscita";
+    motivazione = "Impossibile ricavare il nome FIT originale: confronto non conclusivo";
+  } else if (!originalFilename) {
+    confronto = "verifica_fit_non_eseguita";
+    motivazione = "Nome FIT originale non disponibile";
+  } else if (candidates.some(a => sourceInfo(a).origine === "strava")) {
     confronto = "presente_strava";
-    motivazione = "Attivita' simile presente con origine Strava; FIT iGPSPORT non confermato";
+    motivazione = "Attivita' simile da Strava, ma external_id FIT iGPSPORT non trovato";
   } else if (candidates.length) {
-    confronto = "presente_origine_incerta";
-    motivazione = "Attivita' simile presente; origine del FIT non dimostrata";
+    confronto = "presente_altro_file";
+    motivazione = "Attivita' simile presente ma external_id FIT originale differente o assente";
+  } else {
+    confronto = "fit_non_trovato";
+    motivazione = "Nome FIT originale non trovato negli external_id consultati";
   }
-  const selectedMatch = confronto === "presente_strava"
-    ? candidates.find(a => sourceInfo(a).origine === "strava") : match;
-  const selectedInfo = selectedMatch ? sourceInfo(selectedMatch) : info;
   return {
     ...igp,
+    nomeFitOriginale: originalFilename,
     confronto,
-    intervalsId: selectedMatch?.id ?? null,
-    origineIntervals: selectedInfo?.origine ?? null,
-    sorgenteDichiarata: selectedInfo?.metadata ?? null,
-    numeroCandidati: selected.length,
-    fitIGPSPORTConfermato: false,
+    intervalsId: candidate?.id ?? null,
+    origineIntervals: source?.origine ?? null,
+    sorgenteDichiarata: source?.metadata ?? null,
+    fitIGPSPORTConfermato: Boolean(exact),
     motivazione
   };
 }
+
+// Recupera il FIT solo per calcolarne il nome originale, senza salvarlo.
+// Fallisce in modo conservativo se il server non risponde o il file non e' valido.
+async function getOriginalFitFilename(rideId, token) {
+  const urlResponse = await fetch(
+    IGPSPORT_API + "web-gateway/web-analyze/activity/getDownloadUrl/" + encodeURIComponent(String(rideId)),
+    { headers: { Authorization: "Bearer " + token, Accept: "application/json" },
+      redirect: "manual", signal: AbortSignal.timeout(15000) }
+  );
+  if (!urlResponse.ok) throw new Error("getDownloadUrl HTTP " + urlResponse.status);
+  const payload = await urlResponse.json();
+  if (payload?.code !== undefined && payload.code !== 0) throw new Error("getDownloadUrl API error");
+  const data = payload?.data;
+  const signed = typeof data === "string" ? data : data?.url ?? data?.downloadUrl ?? data?.fitUrl;
+  if (typeof signed !== "string") throw new Error("FIT URL mancante");
+  const target = new URL(signed);
+  if (target.protocol !== "https:" || target.username || target.password || target.port ||
+      !isAllowedFitHost(target.hostname)) throw new Error("FIT host non autorizzato");
+  const fileResponse = await fetch(target.toString(), {
+    method: "GET", redirect: "manual", signal: AbortSignal.timeout(25000)
+  });
+  if (!fileResponse.ok || !fileResponse.body) throw new Error("FIT download HTTP " + fileResponse.status);
+  const declared = Number(fileResponse.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_FIT_BYTES) throw new Error("FIT troppo grande");
+  const reader = fileResponse.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_FIT_BYTES) { await reader.cancel(); throw new Error("FIT troppo grande"); }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  if (total < 14 || (bytes[0] !== 12 && bytes[0] !== 14) ||
+      String.fromCharCode(...bytes.subarray(8, 12)) !== ".FIT") throw new Error("Non e' un FIT");
+  const size = new DataView(bytes.buffer).getUint32(4, true);
+  if (bytes[0] + size + 2 !== total) throw new Error("FIT incompleto");
+  const date = getFitStartTime(bytes);
+  if (!date) throw new Error("Ora di partenza FIT non disponibile");
+  return makeFitFilename(date);
+}
 async function getIGPSPORTComparison(url, env) {
   if (!env.INTERVALS_API_KEY) return apiError("INTERVALS_API_KEY mancante", 503);
-  const limit = getNumber(url, "limit", 20, 200);
+  const limit = getNumber(url, "limit", 10, 20);
   try {
     const raw = await fetchIGPSPORTActivities(limit, env);
     const igpsport = raw.map(normalizeActivity);
-    if (!igpsport.length) return jsonResponse({ success: true, version: "6.1", total: 0, activities: [] });
+    if (!igpsport.length) return jsonResponse({ success: true, version: "6.2", total: 0, activities: [] });
     const days = igpsport.map(a => isoDay(a.data)).filter(Boolean).sort();
     if (!days.length) return apiError("Date iGPSPORT non riconosciute");
     const oldest = new Date(days[0] + "T00:00:00Z");
@@ -610,15 +662,30 @@ async function getIGPSPORTComparison(url, env) {
     if (!result.ok) return result;
     const intervals = await result.json();
     if (!Array.isArray(intervals)) return apiError("Formato attività Intervals.icu non valido");
-    const activities = igpsport.map(a => compareOne(a, intervals));
-    const counts = { id_compatibile: 0, presente_strava: 0, presente_origine_incerta: 0, non_trovato: 0 };
+    const token = await igpsportLogin(env);
+    const activities = [];
+    for (const a of igpsport) {
+      let originalFilename = null;
+      let fitError = null;
+      try {
+        originalFilename = await getOriginalFitFilename(a.id, token);
+      } catch (error) {
+        fitError = error.name || "Error";
+        console.warn("FIT filename check failed for ride", a.id, fitError);
+      }
+      activities.push(compareOne(a, intervals, originalFilename, fitError));
+    }
+    const counts = {
+      fit_originale_presente: 0, presente_strava: 0, presente_altro_file: 0,
+      fit_non_trovato: 0, verifica_fit_non_riuscita: 0, verifica_fit_non_eseguita: 0
+    };
     for (const a of activities) counts[a.confronto]++;
     return jsonResponse({
-      success: true, version: "6.1", mode: "sola lettura",
+      success: true, version: "6.2", mode: "sola lettura",
       limit, total: activities.length,
       intervallo: { oldest: formatDate(oldest), newest: formatDate(newest) },
       counts, activities,
-      avvertenza: "Il confronto identifica la sorgente solo quando dichiarata nei metadati Intervals. Nessuna corrispondenza conferma da sola il FIT originale; nessun upload automatico."
+      avvertenza: "Il FIT viene letto temporaneamente per ricavare il nome. Solo external_id identico conferma la presenza; non_trovato non autorizza upload automatico."
     });
   } catch (error) {
     console.error("Comparison error:", error.name, error.message);
@@ -628,7 +695,7 @@ async function getIGPSPORTComparison(url, env) {
 
 function getStatus(env) {
   return jsonResponse({
-    application: "iGPSPORT Sync", version: "6.1",
+    application: "iGPSPORT Sync", version: "6.2",
     intervals: env.INTERVALS_API_KEY ? "configurato" : "non configurato",
     igpsport: env.IGPSPORT_USERNAME && env.IGPSPORT_PASSWORD ? "configurato" : "non configurato",
     dropbox: "non collegato", mode: "sola lettura"
