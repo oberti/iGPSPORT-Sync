@@ -1110,6 +1110,19 @@ async function readSecretKV(env,key) {
  return new TextDecoder().decode(decoded);
 }
 
+
+async function plannedRange(url,env){
+  const from=url.searchParams.get("from"),to=url.searchParams.get("to");
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(from||"")||!/^\d{4}-\d{2}-\d{2}$/.test(to||""))return apiError("Date non valide",400);
+  const a=Date.parse(from+"T00:00:00Z"),b=Date.parse(to+"T00:00:00Z");
+  if(!Number.isFinite(a)||!Number.isFinite(b)||b<a||b-a>30*86400000)return apiError("Seleziona un intervallo massimo di 31 giorni",400);
+  const r=await intervalsRequest("/athlete/0/events?oldest="+from+"&newest="+to,env);
+  if(!r.ok)return r;
+  const events=await r.json();if(!Array.isArray(events))return apiError("Calendario non valido",502);
+  const types=new Set(["Ride","VirtualRide","MountainBikeRide","GravelRide","EBikeRide","EMountainBikeRide","TrackRide","Cyclocross"]);
+  return jsonResponse({success:true,events:events.filter(e=>e.category==="WORKOUT"&&types.has(e.type)).map(e=>({id:e.id,name:e.name||"Allenamento",date:e.start_date_local,type:e.type,description:e.description||"",duration:e.workout_doc?.duration??null,steps:e.workout_doc?.steps?.length??0,structured:Boolean(e.workout_doc?.steps?.length)}))});
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1136,6 +1149,7 @@ export default {
       if (path === "/api/status") return getStatus(runtimeEnv);
       if (path === "/api/activities") return getIntervalsActivities(url, runtimeEnv);
       if (path === "/api/planned") return getIntervalsPlanned(url, runtimeEnv);
+      if (path === "/api/planned-range") return plannedRange(url,runtimeEnv);
       if (path === "/api/igpsport/activities") return getIGPSPORTActivities(url, runtimeEnv);
       if (path === "/api/igpsport/fields") return getIGPSPORTFields(runtimeEnv);
       if (path === "/api/igpsport/fit-check") return checkIGPSPORTFit(runtimeEnv);
