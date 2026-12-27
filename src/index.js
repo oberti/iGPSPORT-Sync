@@ -11,7 +11,7 @@
 const INTERVALS_API = "https://intervals.icu/api/v1";
 
 const IGPSPORT_API =
-  "https://prod.zh.igpsport.com/service/";
+  "https://prod.en.igpsport.com/service/";
 
 // ======================================================
 // RISPOSTE JSON
