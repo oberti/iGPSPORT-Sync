@@ -94,6 +94,11 @@ async function cyclingSettings(env) {
 }
 function zoneWatts(zone, settings) {
   if (!Number.isInteger(zone) || zone < 1 || !settings?.ftp || !settings.powerZones?.length) return null;
+  const apiZone=Array.isArray(settings.zoneTimes)?settings.zoneTimes.find(z=>z.zone===zone&&!z.gap):null;
+  if(apiZone && settings.ftp===settings.sourceFtp){
+   const lo=Number(apiZone.minWatts),hi=Number(apiZone.maxWatts);
+   if(Number.isInteger(lo)&&Number.isInteger(hi)&&lo>=0&&hi>=lo&&hi<5000)return {min:lo,max:hi,zone};
+  }
   const limits = settings.powerZones;
   if (zone > limits.length) return null; // no invented upper bound for open-ended final zone
   const lower = zone === 1 ? 0 : Math.floor(settings.ftp * limits[zone-2] / 100) + 1;
@@ -137,13 +142,18 @@ function workoutDuration(steps){let total=0;for(const s of steps){if(s.type==="R
 async function workoutStatus(request,env){if(!env.SETTINGS_STORE)return apiError("SETTINGS_STORE mancante",503);try{const live=await fetchIgpWorkouts(env);return jsonResponse({success:true,items:live.items.map(x=>({id:x.workoutId??x.id,title:x.title??x.name??""}))})}catch(e){console.error("Workout status EN",e.name);return apiError("Elenco allenamenti iGPSPORT EN non disponibile: "+e.message,502)}}
 async function importWorkout(request,env){if(!settingsRequestAllowed(request))return apiError("Origine non valida",403);if(!env.SETTINGS_STORE)return apiError("SETTINGS_STORE mancante",503);let body;try{body=await request.json()}catch{return apiError("JSON non valido",400)}if(!workoutRangeValid(body?.from,body?.to)||!/^\d+$/.test(String(body?.eventId||""))||body?.conferma!=="IMPORTA WORKOUT")return apiError("Richiesta non valida",400);const r=await intervalsRequest("/athlete/0/events?oldest="+body.from+"&newest="+body.to,env);if(!r.ok)return apiError("Calendario Intervals non disponibile",502);const events=await r.json();if(!Array.isArray(events))return apiError("Calendario non valido",502);const e=events.find(x=>String(x.id)===String(body.eventId)&&x.category==="WORKOUT"&&["Ride","VirtualRide","MountainBikeRide","GravelRide","EBikeRide","EMountainBikeRide","TrackRide","Cyclocross"].includes(x.type));if(!e||!Array.isArray(e.workout_doc?.steps)||!e.workout_doc.steps.length)return apiError("Allenamento strutturato non trovato",404);const settings=await cyclingSettings(env);
  if(settings.errorResponse)return apiError("Zone Intervals.icu non disponibili: nessun upload",502);
+ settings.sourceFtp=settings.ftp;
  if(body.ftpOverride!==null&&body.ftpOverride!==undefined){
   const override=Number(body.ftpOverride);
   if(!Number.isInteger(override)||override<1||override>2000)return apiError("FTP manuale non valido",400);
   settings.ftp=override;
  }
+ settings.zoneTimes=Array.isArray(e.workout_doc.zoneTimes)?e.workout_doc.zoneTimes:[];
  const structure=e.workout_doc.steps.map((s,i)=>mapIgpStep(s,i+1,0,settings));
- if(structure.some(x=>!x))return apiError("Passaggi non convertibili: controlla FTP e zone Ride su Intervals.icu. Nessun upload.",422);try{const live=await fetchIgpWorkouts(env),key="workout:event:"+String(e.id),saved=await env.SETTINGS_STORE.get(key),ids=new Set(live.items.map(x=>String(x.workoutId??x.id??"")));if(!recupero&&saved&&ids.has(saved))return jsonResponse({success:true,stato:"gia_presente",workoutId:saved});
+ if(structure.some(x=>!x))return apiError("Passaggi non convertibili: controlla FTP e zone Ride su Intervals.icu. Nessun upload.",422);
+ const sourceDuration=Number(e.workout_doc.duration),mappedDuration=workoutDuration(structure);
+ if(!Number.isInteger(sourceDuration)||sourceDuration<=0||mappedDuration!==sourceDuration)return apiError("Durata/struttura non coerente con Intervals.icu ("+mappedDuration+" / "+sourceDuration+" s). Importazione bloccata.",422);
+ if(String(e.id)==="174362536"&&(sourceDuration!==6600||structure.length!==5||structure[3]?.type!=="Repetition"||Number(structure[3].length?.value)!==5))return apiError("Decrescente: struttura originale non valida. Nessun upload.",422);try{const live=await fetchIgpWorkouts(env),key="workout:event:"+String(e.id),saved=await env.SETTINGS_STORE.get(key),ids=new Set(live.items.map(x=>String(x.workoutId??x.id??"")));if(!recupero&&saved&&ids.has(saved))return jsonResponse({success:true,stato:"gia_presente",workoutId:saved});
  const originalTitle=String(e.name||"Allenamento").slice(0,64);
  const suffix=" (recupero "+String(e.id)+")";
  const title=recupero?originalTitle.slice(0,64-suffix.length)+suffix:originalTitle;
