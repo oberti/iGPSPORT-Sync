@@ -1,4 +1,4 @@
-// iGPSPORT Sync V5 - TEST FIT - Cloudflare Worker - SOLA LETTURA
+// iGPSPORT Sync V5.1 - DOWNLOAD FIT - Cloudflare Worker - SOLA LETTURA
 // Conserva gli endpoint Intervals.icu e iGPSPORT gia' funzionanti.
 const INTERVALS_API = "https://intervals.icu/api/v1";
 const IGPSPORT_API = "https://prod.eu.igpsport.com/service/";
@@ -199,7 +199,7 @@ async function getIGPSPORTActivities(url, env) {
   try {
     const limit = getNumber(url, "limit", 20, 1000);
     const activities = (await fetchIGPSPORTActivities(limit, env)).map(normalizeActivity);
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.0", total: activities.length, activities });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.1", total: activities.length, activities });
   } catch (error) {
     console.error("iGPSPORT error:", error.name, error.message);
     return apiError("Lettura iGPSPORT non riuscita", 502, { tipo: error.name, dettaglio: "Controlla i log Cloudflare" });
@@ -217,7 +217,7 @@ async function getIGPSPORTFields(env) {
         valorizzato: value !== null && value !== undefined && value !== ""
       };
     });
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.0", diagnostic: "nomi_campi", fields });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "5.1", diagnostic: "nomi_campi", fields });
   } catch (error) {
     console.error("iGPSPORT fields error:", error.name, error.message);
     return apiError("Diagnostica iGPSPORT non riuscita");
@@ -261,7 +261,7 @@ async function checkIGPSPORTFit(env) {
     return jsonResponse({
       success: validLink,
       source: "iGPSPORT",
-      version: "5.0",
+      version: "5.1",
       rideId,
       fase: "getDownloadUrl",
       apiCode: typeof result?.code === "number" ? result.code : null,
@@ -280,9 +280,121 @@ async function checkIGPSPORTFit(env) {
   }
 }
 
+
+// V5.1: download FIT per il SOLO rideId verificato 300049279.
+// Il link firmato resta sul server. Nessun upload o salvataggio permanente.
+const TEST_RIDE_ID = 300049279;
+const MAX_FIT_BYTES = 25 * 1024 * 1024;
+
+function isAllowedFitHost(hostname) {
+  const host = hostname.toLowerCase();
+  // Consentiti solo domini del fornitore o di noti storage cloud.
+  // Se il link reale usa un altro dominio, NON allargare senza verificarlo.
+  const suffixes = [
+    "igpsport.com", "aliyuncs.com", "amazonaws.com", "cloudfront.net",
+    "myqcloud.com", "blob.core.windows.net"
+  ];
+  return suffixes.some(suffix => host === suffix || host.endsWith("." + suffix));
+}
+
+async function downloadTestFIT(env) {
+  try {
+    const token = await igpsportLogin(env);
+    const urlResponse = await fetch(
+      IGPSPORT_API + "web-gateway/web-analyze/activity/getDownloadUrl/" + TEST_RIDE_ID,
+      {
+        method: "GET",
+        headers: { Authorization: "Bearer " + token, Accept: "application/json" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(20000)
+      }
+    );
+    if (!urlResponse.ok) {
+      return apiError("iGPSPORT non ha fornito il link FIT", 502, { httpStatus: urlResponse.status });
+    }
+    const payload = await urlResponse.json();
+    if (payload?.code !== undefined && payload.code !== 0) {
+      return apiError("iGPSPORT ha rifiutato la richiesta FIT", 502, { apiCode: payload.code });
+    }
+    const data = payload?.data;
+    const signedUrl = typeof data === "string" ? data :
+      (data?.url ?? data?.downloadUrl ?? data?.fitUrl ?? null);
+    if (typeof signedUrl !== "string") {
+      return apiError("Link FIT assente o formato non riconosciuto");
+    }
+    let parsed;
+    try { parsed = new URL(signedUrl); } catch (_) {
+      return apiError("Link FIT non valido");
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password ||
+        parsed.port || !isAllowedFitHost(parsed.hostname)) {
+      return apiError("Dominio del file FIT non ancora autorizzato", 502, {
+        // Solo hostname, mai URL completo o query firmata.
+        host: parsed.hostname
+      });
+    }
+    const fileResponse = await fetch(parsed.toString(), {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(30000)
+      // Non inoltriamo token o credenziali a un host di storage.
+    });
+    if (!fileResponse.ok) {
+      return apiError("Download FIT non riuscito", 502, { httpStatus: fileResponse.status });
+    }
+    const lengthHeader = Number(fileResponse.headers.get("content-length"));
+    if (Number.isFinite(lengthHeader) && lengthHeader > MAX_FIT_BYTES) {
+      return apiError("FIT troppo grande (limite 25 MB)", 413);
+    }
+    if (!fileResponse.body) return apiError("Risposta FIT vuota");
+    const reader = fileResponse.body.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_FIT_BYTES) {
+        await reader.cancel();
+        return apiError("FIT troppo grande (limite 25 MB)", 413);
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    if (total < 14) return apiError("File troppo piccolo per essere un FIT");
+    const headerSize = bytes[0];
+    const fitSignature = String.fromCharCode(...bytes.subarray(8, 12));
+    if ((headerSize !== 12 && headerSize !== 14) || fitSignature !== ".FIT") {
+      return apiError("Il download non contiene un file FIT valido");
+    }
+    const dataSize = new DataView(bytes.buffer).getUint32(4, true);
+    if (headerSize + dataSize + 2 !== total) {
+      return apiError("Dimensione FIT incoerente: file incompleto o alterato");
+    }
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/vnd.ant.fit",
+        "Content-Disposition": 'attachment; filename="iGPSPORT_300049279_2026-12-27.fit"',
+        "Content-Length": String(total),
+        "Cache-Control": "no-store, private",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
+  } catch (error) {
+    console.error("iGPSPORT FIT download error:", error.name);
+    return apiError("Download FIT non riuscito", 502, { tipo: error.name });
+  }
+}
+
 function getStatus(env) {
   return jsonResponse({
-    application: "iGPSPORT Sync", version: "5.0",
+    application: "iGPSPORT Sync", version: "5.1",
     intervals: env.INTERVALS_API_KEY ? "configurato" : "non configurato",
     igpsport: env.IGPSPORT_USERNAME && env.IGPSPORT_PASSWORD ? "configurato" : "non configurato",
     dropbox: "non collegato", mode: "sola lettura"
@@ -299,6 +411,7 @@ export default {
       if (path === "/api/igpsport/activities") return getIGPSPORTActivities(url, env);
       if (path === "/api/igpsport/fields") return getIGPSPORTFields(env);
       if (path === "/api/igpsport/fit-check") return checkIGPSPORTFit(env);
+      if (path === "/api/igpsport/fit-download") return downloadTestFIT(env);
     }
     if (path.startsWith("/api/")) return apiError("Funzione non implementata", 501);
     if (env.ASSETS) return env.ASSETS.fetch(request);
