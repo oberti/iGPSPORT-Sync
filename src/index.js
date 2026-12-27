@@ -1,4 +1,4 @@
-// iGPSPORT Sync V8.1 - SINCRONIZZA MANCANTI - Cloudflare Worker - SOLA LETTURA
+// iGPSPORT Sync V8.2 - BATCH 100 - Cloudflare Worker - SOLA LETTURA
 // Conserva gli endpoint Intervals.icu e iGPSPORT gia' funzionanti.
 const INTERVALS_API = "https://intervals.icu/api/v1";
 const IGPSPORT_API = "https://prod.eu.igpsport.com/service/";
@@ -199,7 +199,7 @@ async function getIGPSPORTActivities(url, env) {
   try {
     const limit = getNumber(url, "limit", 20, 1000);
     const activities = (await fetchIGPSPORTActivities(limit, env)).map(normalizeActivity);
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "8.1", total: activities.length, activities });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "8.2", total: activities.length, activities });
   } catch (error) {
     console.error("iGPSPORT error:", error.name, error.message);
     return apiError("Lettura iGPSPORT non riuscita", 502, { tipo: error.name, dettaglio: "Controlla i log Cloudflare" });
@@ -217,7 +217,7 @@ async function getIGPSPORTFields(env) {
         valorizzato: value !== null && value !== undefined && value !== ""
       };
     });
-    return jsonResponse({ success: true, source: "iGPSPORT", version: "8.1", diagnostic: "nomi_campi", fields });
+    return jsonResponse({ success: true, source: "iGPSPORT", version: "8.2", diagnostic: "nomi_campi", fields });
   } catch (error) {
     console.error("iGPSPORT fields error:", error.name, error.message);
     return apiError("Diagnostica iGPSPORT non riuscita");
@@ -261,7 +261,7 @@ async function checkIGPSPORTFit(env) {
     return jsonResponse({
       success: validLink,
       source: "iGPSPORT",
-      version: "8.1",
+      version: "8.2",
       rideId,
       fase: "getDownloadUrl",
       apiCode: typeof result?.code === "number" ? result.code : null,
@@ -646,11 +646,15 @@ async function getOriginalFitFilename(rideId, token) {
 }
 async function getIGPSPORTComparison(url, env) {
   if (!env.INTERVALS_API_KEY) return apiError("INTERVALS_API_KEY mancante", 503);
-  const limit = getNumber(url, "limit", 10, 20);
+  const limit = getNumber(url, "limit", 5, 10);
+  const offsetRaw = Number(url.searchParams.get("offset") ?? "0");
+  if (!Number.isInteger(offsetRaw) || offsetRaw < 0 || offsetRaw > 95 || offsetRaw + limit > 100) {
+    return apiError("Offset/limit non validi (massimo 100)", 400);
+  }
   try {
-    const raw = await fetchIGPSPORTActivities(limit, env);
-    const igpsport = raw.map(normalizeActivity);
-    if (!igpsport.length) return jsonResponse({ success: true, version: "8.1", total: 0, activities: [] });
+    const raw = await fetchIGPSPORTActivities(offsetRaw + limit, env);
+    const igpsport = raw.slice(offsetRaw, offsetRaw + limit).map(normalizeActivity);
+    if (!igpsport.length) return jsonResponse({ success: true, version: "8.2", total: 0, activities: [] });
     const days = igpsport.map(a => isoDay(a.data)).filter(Boolean).sort();
     if (!days.length) return apiError("Date iGPSPORT non riconosciute");
     const oldest = new Date(days[0] + "T00:00:00Z");
@@ -681,8 +685,8 @@ async function getIGPSPORTComparison(url, env) {
     };
     for (const a of activities) counts[a.confronto]++;
     return jsonResponse({
-      success: true, version: "8.1", mode: "sola lettura",
-      limit, total: activities.length,
+      success: true, version: "8.2", mode: "sola lettura",
+      limit, offset: offsetRaw, total: activities.length,
       intervallo: { oldest: formatDate(oldest), newest: formatDate(newest) },
       counts, activities,
       avvertenza: "Il FIT viene letto temporaneamente per ricavare il nome. Solo external_id identico conferma la presenza; non_trovato non autorizza upload automatico."
@@ -821,13 +825,17 @@ async function syncMissingFits(request, env) {
   let body;
   try { body = await request.json(); } catch (_) { return apiError("JSON non valido", 400); }
   const limit = Number(body?.limit);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 5 || body?.conferma !== "SINCRONIZZA MANCANTI") {
-    return apiError("Conferma mancante o limite non valido (massimo 5)", 400);
+  const offset = Number(body?.offset ?? 0);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 5 ||
+      !Number.isInteger(offset) || offset < 0 || offset > 95 || offset + limit > 100 ||
+      body?.conferma !== "SINCRONIZZA MANCANTI") {
+    return apiError("Conferma o intervallo non validi (5 per batch, massimo 100)", 400);
   }
   if (!env.INTERVALS_API_KEY) return apiError("INTERVALS_API_KEY mancante", 503);
   // Nuovo confronto server-side al momento del click: non ci fidiamo di ID inviati dal browser.
   const compareUrl = new URL(request.url);
   compareUrl.searchParams.set("limit", String(limit));
+  compareUrl.searchParams.set("offset", String(offset));
   const comparison = await getIGPSPORTComparison(compareUrl, env);
   if (!comparison.ok) return apiError("Confronto preliminare non riuscito; nessun upload", 502);
   const data = await comparison.json();
@@ -843,7 +851,7 @@ async function syncMissingFits(request, env) {
   }
   return jsonResponse({
     success: results.every(r => r.stato !== "errore"),
-    version: "8.1", mode: "manuale",
+    version: "8.2", mode: "manuale", offset,
     analizzati: data.activities.length,
     mancantiPrimaDelCaricamento: missing.length,
     caricati: results.filter(r => r.stato === "caricato").length,
@@ -855,7 +863,7 @@ async function syncMissingFits(request, env) {
 
 function getStatus(env) {
   return jsonResponse({
-    application: "iGPSPORT Sync", version: "8.1",
+    application: "iGPSPORT Sync", version: "8.2",
     intervals: env.INTERVALS_API_KEY ? "configurato" : "non configurato",
     igpsport: env.IGPSPORT_USERNAME && env.IGPSPORT_PASSWORD ? "configurato" : "non configurato",
     dropbox: "non collegato", mode: "sola lettura"
