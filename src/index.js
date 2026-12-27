@@ -1,14 +1,21 @@
 // ======================================================
-// iGPSPORT SYNC V2.1
+// iGPSPORT SYNC V3
 // Cloudflare Workers
-// Intervals.icu API - Lettura attività e allenamenti
+//
+// iGPSPORT: lettura allenamenti
+// Intervals.icu: attività e pianificati
+//
+// Modalità: SOLA LETTURA
 // ======================================================
 
-const API_BASE = "https://intervals.icu/api/v1";
+const INTERVALS_API = "https://intervals.icu/api/v1";
 
-// ------------------------------------------------------
-// Risposte JSON
-// ------------------------------------------------------
+const IGPSPORT_API =
+  "https://prod.zh.igpsport.com/service/";
+
+// ======================================================
+// RISPOSTE JSON
+// ======================================================
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -21,217 +28,178 @@ function jsonResponse(data, status = 200) {
   });
 }
 
-// ------------------------------------------------------
-// Gestione date
-// ------------------------------------------------------
+// ======================================================
+// GESTIONE ERRORI
+// ======================================================
+
+function apiError(message, status = 502, details = {}) {
+  return jsonResponse({
+    success: false,
+    error: message,
+    ...details
+  }, status);
+}
+
+// ======================================================
+// GESTIONE DATE
+// ======================================================
 
 function formatDate(date) {
   return date.toISOString().slice(0, 10);
 }
 
-function getDateRange(days, future = false) {
+function dateRange(days, future = false) {
   const today = new Date();
 
   const other = new Date(today);
 
-  if (future) {
-    other.setUTCDate(other.getUTCDate() + days);
+  other.setUTCDate(
+    other.getUTCDate() + (future ? days : -days)
+  );
 
-    return {
-      oldest: formatDate(today),
-      newest: formatDate(other)
-    };
-  }
-
-  other.setUTCDate(other.getUTCDate() - days);
-
-  return {
-    oldest: formatDate(other),
-    newest: formatDate(today)
-  };
+  return future
+    ? {
+        oldest: formatDate(today),
+        newest: formatDate(other)
+      }
+    : {
+        oldest: formatDate(other),
+        newest: formatDate(today)
+      };
 }
 
-// ------------------------------------------------------
-// Validazione parametri
-// ------------------------------------------------------
-
-function getDays(url, defaultValue, maximum) {
-  const raw = url.searchParams.get("days");
+function getNumber(url, name, fallback, maximum) {
+  const raw = url.searchParams.get(name);
 
   if (raw === null) {
-    return defaultValue;
+    return fallback;
   }
 
-  const days = Number(raw);
+  const number = Number(raw);
 
-  if (!Number.isInteger(days) || days < 1) {
-    return defaultValue;
+  if (!Number.isInteger(number) || number < 1) {
+    return fallback;
   }
 
-  return Math.min(days, maximum);
+  return Math.min(number, maximum);
 }
 
-// ------------------------------------------------------
-// Connessione Intervals.icu
-// ------------------------------------------------------
+// ======================================================
+// INTERVALS.ICU - AUTENTICAZIONE
+// ======================================================
 
 async function intervalsRequest(path, env) {
 
   if (!env.INTERVALS_API_KEY) {
-    return jsonResponse({
-      error: "INTERVALS_API_KEY mancante",
-      dettaglio: "Controlla i Secrets del Worker in Production."
-    }, 503);
+    return apiError(
+      "INTERVALS_API_KEY mancante",
+      503
+    );
   }
 
-  const credentials = "API_KEY:" + env.INTERVALS_API_KEY;
+  const credentials =
+    "API_KEY:" + env.INTERVALS_API_KEY;
 
-  const authorization = "Basic " + btoa(credentials);
+  const authorization =
+    "Basic " + btoa(credentials);
 
   try {
 
-    const response = await fetch(API_BASE + path, {
-      method: "GET",
-      headers: {
-        "Authorization": authorization,
-        "Accept": "application/json"
-      },
-      redirect: "manual"
-    });
+    const response = await fetch(
+      INTERVALS_API + path,
+      {
+        method: "GET",
+        headers: {
+          "Authorization": authorization,
+          "Accept": "application/json"
+        },
+        redirect: "manual"
+      }
+    );
 
-    // Autenticazione non riuscita
     if (response.status === 401) {
-      return jsonResponse({
-        error: "Autenticazione Intervals.icu fallita",
-        httpStatus: 401,
-        dettaglio: "Controlla la validità della API Key."
-      }, 502);
-    }
-
-    // Accesso negato
-    if (response.status === 403) {
-      return jsonResponse({
-        error: "Accesso Intervals.icu negato",
-        httpStatus: 403
-      }, 502);
-    }
-
-    // Redirect inatteso
-    if (
-      response.status >= 300 &&
-      response.status < 400
-    ) {
-      return jsonResponse({
-        error: "Redirect inatteso da Intervals.icu",
-        httpStatus: response.status
-      }, 502);
-    }
-
-    // Altri errori HTTP
-    if (!response.ok) {
-      return jsonResponse({
-        error: "Errore API Intervals.icu",
-        httpStatus: response.status,
-        dettaglio: "La richiesta è stata rifiutata dal server."
-      }, 502);
-    }
-
-    // Lettura risposta
-    const text = await response.text();
-
-    let data;
-
-    try {
-      data = JSON.parse(text);
-    } catch (parseError) {
-
-      console.error(
-        "Intervals JSON parsing error:",
-        parseError.name
+      return apiError(
+        "API Key Intervals.icu non valida",
+        502,
+        { httpStatus: 401 }
       );
-
-      return jsonResponse({
-        error: "Risposta Intervals.icu non valida",
-        tipo: parseError.name,
-        dettaglio: "Il server non ha restituito JSON valido."
-      }, 502);
     }
+
+    if (!response.ok) {
+      return apiError(
+        "Errore API Intervals.icu",
+        502,
+        { httpStatus: response.status }
+      );
+    }
+
+    const data = await response.json();
 
     return jsonResponse(data);
 
   } catch (error) {
 
-    // Diagnostica lato Cloudflare
     console.error(
-      "Intervals connection failure:",
+      "Intervals error:",
       error.name,
       error.message
     );
 
-    return jsonResponse({
-      error: "Connessione a Intervals.icu non riuscita",
-      tipo: error.name || "UnknownError",
-      dettaglio: "Controlla i log del Worker per la causa tecnica."
-    }, 502);
+    return apiError(
+      "Connessione a Intervals.icu non riuscita",
+      502,
+      { tipo: error.name }
+    );
   }
 }
 
-// ------------------------------------------------------
-// Stato collegamenti
-// ------------------------------------------------------
+// ======================================================
+// INTERVALS.ICU - ATTIVITÀ COMPLETATE
+// ======================================================
 
-function getStatus(env) {
+async function getIntervalsActivities(url, env) {
 
-  return jsonResponse({
-    application: "iGPSPORT Sync",
-    version: "2.1",
+  const days = getNumber(
+    url,
+    "days",
+    30,
+    365
+  );
 
-    intervals: env.INTERVALS_API_KEY
-      ? "configurato"
-      : "non configurato",
-
-    igpsport: "non collegato",
-
-    dropbox: "non collegato",
-
-    mode: "sola lettura"
-  });
-}
-
-// ------------------------------------------------------
-// Attività completate
-// ------------------------------------------------------
-
-async function getActivities(url, env) {
-
-  const days = getDays(url, 30, 365);
-
-  const dates = getDateRange(days, false);
+  const dates = dateRange(days);
 
   const path =
     "/athlete/0/activities" +
     "?oldest=" + dates.oldest +
     "&newest=" + dates.newest;
 
-  return await intervalsRequest(path, env);
+  return intervalsRequest(path, env);
 }
 
-// ------------------------------------------------------
-// Allenamenti pianificati
-// ------------------------------------------------------
+// ======================================================
+// INTERVALS.ICU - ALLENAMENTI PIANIFICATI
+// ======================================================
 
-async function getPlanned(url, env) {
+async function getIntervalsPlanned(url, env) {
 
-  const days = getDays(url, 7, 90);
+  const days = getNumber(
+    url,
+    "days",
+    7,
+    90
+  );
 
-  const dates = getDateRange(days, true);
+  const dates = dateRange(days, true);
 
   const path =
     "/athlete/0/events" +
     "?oldest=" + dates.oldest +
     "&newest=" + dates.newest;
 
-  const response = await intervalsRequest(path, env);
+  const response = await intervalsRequest(
+    path,
+    env
+  );
 
   if (!response.ok) {
     return response;
@@ -240,21 +208,312 @@ async function getPlanned(url, env) {
   const events = await response.json();
 
   if (!Array.isArray(events)) {
-    return jsonResponse({
-      error: "Formato calendario non valido"
-    }, 502);
+    return apiError(
+      "Formato calendario Intervals.icu non valido"
+    );
   }
 
-  const workouts = events.filter(
-    event => event.category === "WORKOUT"
+  return jsonResponse(
+    events.filter(
+      event => event.category === "WORKOUT"
+    )
   );
-
-  return jsonResponse(workouts);
 }
 
-// ------------------------------------------------------
-// Cloudflare Worker
-// ------------------------------------------------------
+// ======================================================
+// IGPSPORT - AUTENTICAZIONE
+// ======================================================
+
+async function igpsportLogin(env) {
+
+  if (
+    !env.IGPSPORT_USERNAME ||
+    !env.IGPSPORT_PASSWORD
+  ) {
+    throw new Error(
+      "Credenziali iGPSPORT mancanti nei Secrets"
+    );
+  }
+
+  const loginUrl =
+    IGPSPORT_API + "auth/account/login";
+
+  const response = await fetch(loginUrl, {
+    method: "POST",
+
+    headers: {
+      "Content-Type": "application/json",
+      "Accept": "application/json"
+    },
+
+    body: JSON.stringify({
+      appId: "igpsport-web",
+      username: env.IGPSPORT_USERNAME,
+      password: env.IGPSPORT_PASSWORD
+    }),
+
+    redirect: "manual"
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      "iGPSPORT login HTTP " + response.status
+    );
+  }
+
+  const result = await response.json();
+
+  const token =
+    result?.data?.access_token ||
+    result?.data?.accessToken ||
+    result?.access_token;
+
+  if (!token) {
+    throw new Error(
+      "iGPSPORT non ha restituito un access token"
+    );
+  }
+
+  return token;
+}
+
+// ======================================================
+// IGPSPORT - NORMALIZZAZIONE ATTIVITÀ
+// ======================================================
+
+function extractActivities(result) {
+
+  const data = result?.data;
+
+  if (Array.isArray(data)) {
+    return data;
+  }
+
+  if (!data || typeof data !== "object") {
+    throw new Error(
+      "Formato risposta iGPSPORT non riconosciuto"
+    );
+  }
+
+  const candidates = [
+    data.records,
+    data.list,
+    data.rows,
+    data.activities,
+    data.activityList,
+    data.page?.records,
+    data.page?.list
+  ];
+
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    "Elenco attività non trovato nella risposta iGPSPORT"
+  );
+}
+
+function normalizeActivity(activity) {
+
+  return {
+    id:
+      activity.rideId ??
+      activity.ride_id ??
+      activity.id ??
+      null,
+
+    nome:
+      activity.title ??
+      activity.name ??
+      activity.rideName ??
+      "Allenamento",
+
+    data:
+      activity.startTime ??
+      activity.startDate ??
+      activity.rideTime ??
+      activity.start_time ??
+      null,
+
+    distanza:
+      activity.distance ??
+      activity.totalDistance ??
+      null,
+
+    durata:
+      activity.duration ??
+      activity.totalTime ??
+      activity.movingTime ??
+      null,
+
+    tipo:
+      activity.sportType ??
+      activity.type ??
+      "Ride"
+  };
+}
+
+// ======================================================
+// IGPSPORT - LETTURA ALLENAMENTI
+// ======================================================
+
+async function getIGPSPORTActivities(url, env) {
+
+  const limit = getNumber(
+    url,
+    "limit",
+    20,
+    1000
+  );
+
+  try {
+
+    // 1. Login
+    const token = await igpsportLogin(env);
+
+    // 2. Lettura paginata
+    const allActivities = [];
+
+    const pageSize = 20;
+
+    const maxPages = Math.ceil(
+      limit / pageSize
+    );
+
+    for (
+      let page = 1;
+      page <= maxPages;
+      page++
+    ) {
+
+      const params = new URLSearchParams({
+        pageNo: String(page),
+        pageSize: String(pageSize),
+        sort: "1",
+        reqType: "0"
+      });
+
+      const endpoint =
+        IGPSPORT_API +
+        "web-gateway/web-analyze/activity/queryMyActivity?" +
+        params.toString();
+
+      const response = await fetch(endpoint, {
+        method: "GET",
+
+        headers: {
+          "Authorization": "Bearer " + token,
+          "Accept": "application/json"
+        },
+
+        redirect: "manual"
+      });
+
+      if (!response.ok) {
+        throw new Error(
+          "iGPSPORT attività HTTP " +
+          response.status
+        );
+      }
+
+      const result = await response.json();
+
+      const activities = extractActivities(result);
+
+      allActivities.push(...activities);
+
+      if (activities.length < pageSize) {
+        break;
+      }
+    }
+
+    // 3. Rimuove eventuali ID duplicati
+    const unique = new Map();
+
+    for (const activity of allActivities) {
+
+      const normalized = normalizeActivity(activity);
+
+      if (normalized.id !== null) {
+        unique.set(
+          String(normalized.id),
+          normalized
+        );
+      }
+    }
+
+    // 4. Risultato
+    const activities = Array.from(
+      unique.values()
+    ).slice(0, limit);
+
+    return jsonResponse({
+      success: true,
+      source: "iGPSPORT",
+      total: activities.length,
+      activities
+    });
+
+  } catch (error) {
+
+    console.error(
+      "iGPSPORT error:",
+      error.name,
+      error.message
+    );
+
+    return apiError(
+      "Lettura iGPSPORT non riuscita",
+      502,
+      {
+        tipo: error.name,
+        dettaglio:
+          "Controlla i log Cloudflare per il messaggio tecnico."
+      }
+    );
+  }
+}
+
+// ======================================================
+// STATO COLLEGAMENTI
+// ======================================================
+
+function getStatus(env) {
+
+  const intervalsConfigured =
+    Boolean(env.INTERVALS_API_KEY);
+
+  const igpsportConfigured =
+    Boolean(
+      env.IGPSPORT_USERNAME &&
+      env.IGPSPORT_PASSWORD
+    );
+
+  return jsonResponse({
+    application: "iGPSPORT Sync",
+
+    version: "3.0",
+
+    intervals: intervalsConfigured
+      ? "configurato"
+      : "non configurato",
+
+    igpsport: igpsportConfigured
+      ? "configurato"
+      : "non configurato",
+
+    dropbox: "non collegato",
+
+    mode: "sola lettura"
+  });
+}
+
+// ======================================================
+// CLOUDFLARE WORKER
+// ======================================================
 
 export default {
 
@@ -264,7 +523,7 @@ export default {
 
     const path = url.pathname;
 
-    // Stato applicazione
+    // Stato collegamenti
     if (
       request.method === "GET" &&
       path === "/api/status"
@@ -272,27 +531,36 @@ export default {
       return getStatus(env);
     }
 
-    // Attività completate
+    // Attività Intervals.icu
     if (
       request.method === "GET" &&
       path === "/api/activities"
     ) {
-      return await getActivities(url, env);
+      return getIntervalsActivities(url, env);
     }
 
-    // Allenamenti pianificati
+    // Allenamenti pianificati Intervals.icu
     if (
       request.method === "GET" &&
       path === "/api/planned"
     ) {
-      return await getPlanned(url, env);
+      return getIntervalsPlanned(url, env);
     }
 
-    // API non ancora disponibili
+    // Attività iGPSPORT
+    if (
+      request.method === "GET" &&
+      path === "/api/igpsport/activities"
+    ) {
+      return getIGPSPORTActivities(url, env);
+    }
+
+    // API non disponibili
     if (path.startsWith("/api/")) {
-      return jsonResponse({
-        error: "Funzione non ancora implementata"
-      }, 501);
+      return apiError(
+        "Funzione non ancora implementata",
+        501
+      );
     }
 
     // Interfaccia web
@@ -300,8 +568,9 @@ export default {
       return env.ASSETS.fetch(request);
     }
 
-    return jsonResponse({
-      error: "Binding ASSETS mancante"
-    }, 503);
+    return apiError(
+      "Binding ASSETS mancante",
+      503
+    );
   }
 };
